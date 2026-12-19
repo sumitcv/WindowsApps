@@ -76,6 +76,7 @@ CREATE INDEX IF NOT EXISTS idxFilesFolder ON files(folderId, kind, status);
 CREATE INDEX IF NOT EXISTS idxFilesDir ON files(dirPath);
 CREATE INDEX IF NOT EXISTS idxFilesSize ON files(size);
 CREATE INDEX IF NOT EXISTS idxFilesDup ON files(dupGroup);
+CREATE INDEX IF NOT EXISTS idxFilesStarred ON files(folderId) WHERE starred = 1;
 CREATE TABLE IF NOT EXISTS folderStats (
     folderId INTEGER PRIMARY KEY REFERENCES watchedFolders(id) ON DELETE CASCADE,
     mediaCount INTEGER NOT NULL DEFAULT 0,
@@ -358,6 +359,31 @@ class PhotoDB:
         with self.lock:
             row = self.conn.execute(sql, (folderId, *args)).fetchone()
         return ScopeCounts(*(int(v or 0) for v in row))
+
+    def tabCounts(self, folderId: int | None, dirPrefix: str | None) -> dict[str, int]:
+        """Keep / Starred / Dupes chip counts for the scope (media only).
+
+        Index-only lookups (folder+kind+status, the partial starred index and
+        dupGroup), so they stay cheap on million-file libraries; Unreviewed is
+        derived from the O(1) counters: media - queued - keep.
+        """
+        where, args = ["kind IN ('photo','video')"], []
+        if folderId is not None:
+            where.append("folderId = ?")
+            args.append(folderId)
+            folder = self.watchedFolder(folderId)
+            if dirPrefix and folder is not None and normDir(dirPrefix) != normDir(folder.path):
+                clause, clauseArgs = self._dirClause(dirPrefix)
+                where.append(clause)
+                args.extend(clauseArgs)
+        scope = " AND ".join(where)
+        counts = {}
+        with self.lock:
+            for key, extra in (("keep", "status = 'keep'"), ("starred", "starred = 1"),
+                               ("dupes", "dupGroup IS NOT NULL")):
+                counts[key] = int(self.conn.execute(f"SELECT COUNT(*) FROM files WHERE {scope} AND {extra}",
+                                                    args).fetchone()[0])
+        return counts
 
     def reconcileFolder(self, folderId: int, pruneMissing: bool = True) -> tuple[ScopeCounts, int]:
         """Drop rows whose file vanished and rebuild the folder's baseline counters."""

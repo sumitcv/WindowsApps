@@ -8,8 +8,10 @@ scanned in parallel, one thread per drive.
 from __future__ import annotations
 
 import fnmatch
+import mimetypes
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
@@ -233,8 +235,24 @@ def _readBoxHeader(fh) -> tuple[bytes, int, int] | None:
     return boxType, size - headerSize, headerSize
 
 
+MP4_EPOCH_OFFSET = 2082844800  # seconds from 1904-01-01 (QuickTime epoch) to 1970-01-01
+MIN_PLAUSIBLE_EPOCH = 31536000   # 1971: zero / garbage creation times are reported as unknown
+
+
 def mp4Duration(path: str) -> float | None:
     """Duration from the moov/mvhd box. Reads only box headers plus ~100 bytes, so it is instant even on HDDs."""
+    header = mp4Header(path)
+    return header[1] if header else None
+
+
+def mp4CreationTime(path: str) -> float | None:
+    """creation_time from moov/mvhd as a Unix timestamp (what ffprobe reports as format creation_time)."""
+    header = mp4Header(path)
+    return header[0] if header else None
+
+
+def mp4Header(path: str) -> tuple[float | None, float | None] | None:
+    """(creationEpoch, durationSeconds) from the moov/mvhd box, or None when there is no readable mvhd."""
     try:
         with open(path, "rb") as fh:
             for _ in range(MAX_BOX_SCAN):
@@ -256,12 +274,16 @@ def mp4Duration(path: str) -> float | None:
                         continue
                     data = fh.read(min(childPayload, 40))
                     if data[:1] == b"\x01":
+                        created = int.from_bytes(data[4:12], "big")
                         timescale = int.from_bytes(data[20:24], "big")
                         duration = int.from_bytes(data[24:32], "big")
                     else:
+                        created = int.from_bytes(data[4:8], "big")
                         timescale = int.from_bytes(data[12:16], "big")
                         duration = int.from_bytes(data[16:20], "big")
-                    return duration / timescale if timescale else None
+                    epoch = created - MP4_EPOCH_OFFSET
+                    return (float(epoch) if epoch >= MIN_PLAUSIBLE_EPOCH else None,
+                            duration / timescale if timescale else None)
                 return None
     except OSError:
         return None
@@ -294,6 +316,62 @@ def readVideoDuration(path: str) -> float | None:
     if ext == ".avi":
         return aviDuration(path)
     return None
+
+
+EXIF_IFD = 0x8769
+EXIF_DATETIME_ORIGINAL = 36867
+EXIF_DATETIME = 306
+EXTRA_MIME_TYPES = {".heic": "image/heic", ".heif": "image/heif", ".avif": "image/avif", ".webp": "image/webp",
+                    ".mkv": "video/x-matroska", ".mts": "video/mp2t", ".m2ts": "video/mp2t", ".3gp": "video/3gpp",
+                    ".dng": "image/x-adobe-dng", ".cr2": "image/x-canon-cr2", ".nef": "image/x-nikon-nef",
+                    ".arw": "image/x-sony-arw"}
+
+
+def parseExifDate(value) -> float | None:
+    """'YYYY:MM:DD HH:MM:SS' (EXIF local time) -> Unix timestamp."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return time.mktime(time.strptime(value.strip()[:19], "%Y:%m:%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def readDateTaken(path: str, kind: str) -> float | None:
+    """Capture time: EXIF DateTimeOriginal for photos, mvhd creation_time for MP4/MOV videos; None if unknown.
+
+    Called for the selected file only (inspector), never during scans, so it costs nothing on big libraries.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if kind == KIND_VIDEO:
+        return mp4CreationTime(path) if ext in MP4_FAMILY else None
+    if kind != KIND_PHOTO:
+        return None
+    try:
+        from PIL import Image
+
+        if ext in (".heic", ".heif", ".avif"):
+            import Thumbnails
+            if not Thumbnails.registerHeif():
+                return None
+        with Image.open(path) as img:
+            exif = img.getexif()
+            return parseExifDate(exif.get_ifd(EXIF_IFD).get(EXIF_DATETIME_ORIGINAL)) \
+                or parseExifDate(exif.get(EXIF_DATETIME))
+    except Exception:  # noqa: BLE001 - unreadable / metadata-less files simply have no capture date
+        return None
+
+
+def mimeTypeFor(path: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    return EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(path, strict=False)[0] or "application/octet-stream"
+
+
+def typeLabel(path: str, kind: str) -> str:
+    """'JPEG Image (image/jpeg)' style description for the inspector."""
+    ext = os.path.splitext(path)[1].lstrip(".").upper() or "File"
+    noun = {KIND_PHOTO: "Image", KIND_VIDEO: "Video"}.get(kind, "File")
+    return f"{'JPEG' if ext in ('JPG', 'JPE') else ext} {noun} ({mimeTypeFor(path)})"
 
 
 def formatDuration(seconds: float | None) -> str:

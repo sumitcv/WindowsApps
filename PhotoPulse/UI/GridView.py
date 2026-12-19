@@ -17,26 +17,30 @@ Decoded pixmaps live in a 512-1024 MB byte-budget LRU.
 from __future__ import annotations
 
 import os
+import time
 from collections import OrderedDict
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygon
-from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygon
+from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate, QWidget
 
 import Thumbnails
 from Actions import formatExactBytes
-from DB import KIND_PHOTO, KIND_VIDEO, FileRow, PhotoDB
+from DB import KIND_PHOTO, KIND_VIDEO, STATUS_DELETE, STATUS_KEEP, FileRow, PhotoDB
 from Scanner import formatDuration, readVideoDuration
-from UI.ReviewTable import ROLE_ROW, STATUS_COLORS, FileTableModel, enableDragOut
+from UI import Theme
+from UI.ReviewTable import ROLE_ROW, FileTableModel, enableDragOut
 
 GRID_MIN, GRID_MAX, GRID_DEFAULT = 96, 320, 180
 WANTED_LIMIT = 4000
 VIDEO_WANTED_LIMIT = Thumbnails.VIDEO_CONCURRENCY * 8  # small cap = natural coalescing while scrolling
 PREFETCH_SCREENS = 2
 VIDEO_PREFETCH_SCREENS = 1
-TEXT_BAND = 52  # name + exact size lines under each tile
+TILE_GAP = 10  # space around each uniform square tile (name / size appear on hover only)
+TILE_RADIUS = 10
+STATUS_DOT_TOKENS = {STATUS_KEEP: "good", STATUS_DELETE: "danger"}
 VIDEO_LABELS = {Thumbnails.STATE_FAILED: "Unreadable", Thumbnails.STATE_TIMEOUT: "Too slow — skipped",
                 Thumbnails.STATE_NO_TOOL: "No preview"}
 
@@ -74,6 +78,10 @@ class ThumbBroker(QObject):
         # scheduling
         self.visibleIds: set[int] = set()
         self.pinnedId: int | None = None
+        self.stripIds: set[int] = set()  # timeline filmstrip samples (kept queued at the lowest priority)
+        self.pumping = False         # re-entrancy guards: spawning a pool worker on Windows can pump window
+        self.pumpingVideo = False    # messages, and a nested paint must never re-enter executor.submit
+        self.pumpScheduled = False
         self.prefetchPaused = False
         self.closed = False
         self.pendingDims: list[tuple[int, int, int]] = []
@@ -119,6 +127,22 @@ class ThumbBroker(QObject):
             if pix is not None:
                 return pix
         self.enqueue(row, front=False)
+        return None
+
+    def stripPixmap(self, row: FileRow) -> QPixmap | None:
+        """Filmstrip sample: memory or disk thumb, else a lowest-priority photo request (never a video extraction)."""
+        pix = self.cache.get(row.id)
+        if pix is not None:
+            return pix
+        if row.kind == KIND_VIDEO:
+            return self.videoPixmap(row, request=False)
+        if row.kind != KIND_PHOTO or row.id in self.failed or self.closed:
+            return None
+        diskPath = Thumbnails.thumbPathFor(row.path, row.size, row.mtime, Path(self.thumbRoot))
+        if diskPath.exists():
+            return self.loadPixmap(row.id, diskPath)
+        if not self.prefetchPaused:
+            self.enqueue(row, front=True)
         return None
 
     def loadPixmap(self, fileId: int, path: Path | str) -> QPixmap | None:
@@ -187,7 +211,7 @@ class ThumbBroker(QObject):
         self.visibleIds = set(visibleIds)
         if self.pinnedId is not None:
             self.visibleIds.add(self.pinnedId)
-        keep = self.visibleIds | {r.id for r in aheadRows} | {r.id for r in videoAheadRows}
+        keep = self.visibleIds | self.stripIds | {r.id for r in aheadRows} | {r.id for r in videoAheadRows}
         for queue in (self.wanted, self.videoWanted):
             for fileId in [i for i in queue if i not in keep]:
                 del queue[fileId]
@@ -214,9 +238,29 @@ class ThumbBroker(QObject):
                 self.wanted.move_to_end(row.id, last=False)
         while len(self.wanted) > WANTED_LIMIT:
             self.wanted.popitem(last=False)
+        self.schedulePump()
+
+    def schedulePump(self) -> None:
+        """Coalesce queue work into one event-loop turn; requests usually come from paint()."""
+        if not self.pumpScheduled and not self.closed:
+            self.pumpScheduled = True
+            QTimer.singleShot(0, self.runScheduledPump)
+
+    def runScheduledPump(self) -> None:
+        self.pumpScheduled = False
         self.pump()
+        self.pumpVideo()
 
     def pump(self) -> None:
+        if self.pumping:
+            return
+        self.pumping = True
+        try:
+            self.pumpPhotos()
+        finally:
+            self.pumping = False
+
+    def pumpPhotos(self) -> None:
         while self.wanted and len(self.inflight) < self.maxInflight and not self.closed:
             fileId, args = self.wanted.popitem(last=True)
             self.inflight.add(fileId)
@@ -257,7 +301,7 @@ class ThumbBroker(QObject):
                 self.videoWanted.move_to_end(row.id, last=False)
         while len(self.videoWanted) > VIDEO_WANTED_LIMIT:
             self.videoWanted.popitem(last=False)  # oldest request = furthest scrolled away
-        self.pumpVideo()
+        self.schedulePump()
 
     def videoLimit(self) -> int:
         return 1 if self.prefetchPaused else Thumbnails.VIDEO_CONCURRENCY
@@ -269,6 +313,15 @@ class ThumbBroker(QObject):
         return next(reversed(self.videoWanted))
 
     def pumpVideo(self) -> None:
+        if self.pumpingVideo:
+            return
+        self.pumpingVideo = True
+        try:
+            self.pumpVideos()
+        finally:
+            self.pumpingVideo = False
+
+    def pumpVideos(self) -> None:
         while self.videoWanted and not self.videoPaused and not self.closed \
                 and len(self.videoInflight) < self.videoLimit():
             fileId = self.nextVideoId()
@@ -349,47 +402,108 @@ class ThumbBroker(QObject):
             self.videoWanted.pop(fileId, None)
 
 
+def drawCropped(painter: QPainter, target: QRect, pix: QPixmap) -> None:
+    """Fill *target* with *pix* (centre crop, like object-fit: cover) so every tile is uniform."""
+    if pix.width() <= 0 or pix.height() <= 0:
+        return
+    scale = max(target.width() / pix.width(), target.height() / pix.height())
+    srcW, srcH = target.width() / scale, target.height() / scale
+    source = QRectF((pix.width() - srcW) / 2, (pix.height() - srcH) / 2, srcW, srcH)
+    painter.drawPixmap(QRectF(target), pix, source)
+
+
 def drawBadge(painter: QPainter, rect: QRect, text: str, alignRight: bool) -> None:
+    """Dark translucent pill in the bottom corner of *rect* (video duration tag)."""
+    font = QFont(painter.font())
+    font.setPointSizeF(8)
+    font.setBold(True)
+    painter.setFont(font)
     metrics = painter.fontMetrics()
-    width = metrics.horizontalAdvance(text) + 12
-    badge = QRect(rect.right() - width - 6 if alignRight else rect.left() + 6, rect.bottom() - 24, width, 18)
+    width = metrics.horizontalAdvance(text) + 14
+    badge = QRect(rect.right() - width - 7 if alignRight else rect.left() + 7, rect.bottom() - 26, width, 19)
     painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor(0, 0, 0, 165))
-    painter.drawRoundedRect(badge, 4, 4)
-    painter.setPen(QColor("#ffffff"))
+    painter.setBrush(QColor(8, 10, 14, 175))
+    painter.drawRoundedRect(badge, 6, 6)
+    painter.setPen(QColor("#FFFFFF"))
     painter.drawText(badge, Qt.AlignCenter, text)
+    painter.setBrush(Qt.NoBrush)
+
+
+def drawStatusDot(painter: QPainter, rect: QRect, status: str) -> None:
+    token = STATUS_DOT_TOKENS.get(status)
+    if token is None:
+        return
+    center = QPoint(rect.right() - 13, rect.top() + 13)
+    painter.setPen(QPen(QColor(255, 255, 255, 230), 2))
+    painter.setBrush(Theme.color(token))
+    painter.drawEllipse(center, 6, 6)
+    painter.setBrush(Qt.NoBrush)
+
+
+def drawStar(painter: QPainter, rect: QRect) -> None:
+    badge = QRect(rect.left() + 6, rect.top() + 6, 22, 22)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(8, 10, 14, 120))
+    painter.drawEllipse(badge)
+    font = QFont(painter.font())
+    font.setPointSizeF(10)
+    painter.setFont(font)
+    painter.setPen(Theme.color("star"))
+    painter.drawText(badge, Qt.AlignCenter, "★")
     painter.setBrush(Qt.NoBrush)
 
 
 def drawPlaceholder(painter: QPainter, rect: QRect, row: FileRow, duration: float | None = None,
                     status: str = "") -> None:
-    painter.fillRect(rect, QColor("#171c24"))
-    painter.setPen(QPen(QColor("#56627a")))
+    painter.fillRect(rect, Theme.color("tile"))
+    painter.setPen(QPen(Theme.color("placeholder")))
     if row.kind == KIND_VIDEO:
         cx, cy, r = rect.center().x(), rect.center().y() - 6, max(10, rect.width() // 9)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#2b3443"))
+        painter.setBrush(Theme.color("border"))
         painter.drawEllipse(QPoint(cx, cy), r * 2, r * 2)
-        painter.setBrush(QColor("#8fa3c2"))
+        painter.setBrush(Theme.color("placeholder"))
         painter.drawPolygon(QPolygon([QPoint(cx - r // 2, cy - r), QPoint(cx - r // 2, cy + r), QPoint(cx + r, cy)]))
         painter.setBrush(Qt.NoBrush)
-        tag = QRect(rect.left() + 6, rect.top() + 6, 54, 18)
+        tag = QRect(rect.left() + 7, rect.top() + 7, 50, 18)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#2c5fb3"))
-        painter.drawRoundedRect(tag, 4, 4)
-        painter.setPen(QColor("#ffffff"))
+        painter.setBrush(Theme.color("accent"))
+        painter.drawRoundedRect(tag, 5, 5)
+        painter.setPen(QColor("#FFFFFF"))
         painter.drawText(tag, Qt.AlignCenter, row.ext.lstrip(".").upper()[:5] or "VIDEO")
         if duration:
-            drawBadge(painter, rect, formatDuration(duration), alignRight=True)
+            drawBadge(painter, rect, "▶ " + formatDuration(duration), alignRight=False)
         if status:
-            painter.setPen(QColor("#ff8a95") if status in VIDEO_LABELS.values() else QColor("#8a95a8"))
-            painter.drawText(rect.adjusted(0, 0, 0, -30), Qt.AlignHCenter | Qt.AlignBottom, status)
+            painter.setPen(Theme.color("dangerText") if status in VIDEO_LABELS.values() else Theme.color("textMuted"))
+            painter.drawText(rect.adjusted(0, 0, 0, -32), Qt.AlignHCenter | Qt.AlignBottom, status)
     else:
         font = QFont(painter.font())
         font.setBold(True)
         font.setPointSize(max(9, rect.width() // 10))
         painter.setFont(font)
         painter.drawText(rect, Qt.AlignCenter, row.ext.lstrip(".").upper() or "FILE")
+
+
+def drawHoverCaption(painter: QPainter, rect: QRect, row: FileRow, baseFont: QFont) -> None:
+    """Hover-only overlay: file name and exact size on a bottom gradient."""
+    band = QRect(rect.left(), rect.bottom() - 46, rect.width(), 46)
+    gradient = QLinearGradient(band.topLeft(), band.bottomLeft())
+    gradient.setColorAt(0.0, QColor(0, 0, 0, 0))
+    gradient.setColorAt(1.0, QColor(0, 0, 0, 200))
+    painter.fillRect(band, gradient)
+    font = QFont(baseFont)
+    font.setPointSizeF(8.5)
+    font.setBold(True)
+    painter.setFont(font)
+    metrics = painter.fontMetrics()
+    textRect = QRect(band.left() + 8, band.top() + 12, band.width() - 16, 16)
+    painter.setPen(QColor("#FFFFFF"))
+    painter.drawText(textRect, Qt.AlignLeft | Qt.AlignVCenter, metrics.elidedText(row.name, Qt.ElideMiddle, textRect.width()))
+    font.setBold(False)
+    font.setPointSizeF(8)
+    painter.setFont(font)
+    painter.setPen(QColor(255, 255, 255, 200))
+    painter.drawText(textRect.translated(0, 15), Qt.AlignLeft | Qt.AlignVCenter, formatExactBytes(row.size))
 
 
 class GridDelegate(QStyledItemDelegate):
@@ -399,7 +513,7 @@ class GridDelegate(QStyledItemDelegate):
         self.tile = GRID_DEFAULT
 
     def sizeHint(self, option, index) -> QSize:
-        return QSize(self.tile + 12, self.tile + TEXT_BAND)
+        return QSize(self.tile + TILE_GAP, self.tile + TILE_GAP)
 
     def paint(self, painter: QPainter, option, index) -> None:
         row: FileRow | None = index.data(ROLE_ROW)
@@ -408,41 +522,37 @@ class GridDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        cell = option.rect.adjusted(3, 3, -3, -3)
+        half = TILE_GAP // 2
+        cell = option.rect.adjusted(half, half, -half, -half)
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
-        path = QPainterPath()
-        path.addRoundedRect(cell, 8, 8)
-        painter.fillPath(path, QColor("#24406e") if selected else QColor("#1a2029") if hovered else QColor("#13171d"))
-        imageRect = QRect(cell.left() + 3, cell.top() + 3, cell.width() - 6, self.tile)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(cell), TILE_RADIUS, TILE_RADIUS)
+        painter.setClipPath(clip)
+        painter.fillRect(cell, Theme.color("tile"))
         pix = self.broker.pixmapFor(row)
         if pix is not None and not pix.isNull():
-            scaled = pix.size().scaled(imageRect.size(), Qt.KeepAspectRatio)
-            target = QRect(0, 0, scaled.width(), scaled.height())
-            target.moveCenter(imageRect.center())
-            painter.drawPixmap(target, pix)
+            drawCropped(painter, cell, pix)
             if row.kind == KIND_VIDEO:
                 duration = self.broker.durations.get(row.id)
-                drawBadge(painter, target, f"▶ {formatDuration(duration)}" if duration else "▶", alignRight=False)
+                drawBadge(painter, cell, f"▶ {formatDuration(duration)}" if duration else "▶", alignRight=False)
         elif row.kind == KIND_VIDEO:
-            drawPlaceholder(painter, imageRect, row, *self.broker.videoInfo(row))
+            drawPlaceholder(painter, cell, row, *self.broker.videoInfo(row))
         else:
-            drawPlaceholder(painter, imageRect, row)
-        statusColor = STATUS_COLORS.get(row.status)
-        if statusColor is not None:
-            painter.setPen(QPen(statusColor, 3))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(cell.adjusted(1, 1, -1, -1), 8, 8)
+            drawPlaceholder(painter, cell, row)
+        if hovered:
+            drawHoverCaption(painter, cell, row, option.font)
+        painter.setClipping(False)
+        drawStatusDot(painter, cell, row.status)
         if row.starred:
-            painter.setPen(QColor("#f2c94c"))
-            painter.drawText(imageRect.adjusted(0, 4, -8, 0), Qt.AlignTop | Qt.AlignRight, "★")
-        metrics = option.fontMetrics
-        textRect = QRect(cell.left() + 6, imageRect.bottom() + 4, cell.width() - 12, 16)
-        painter.setPen(QColor("#d7dce4"))
-        painter.drawText(textRect, Qt.AlignLeft | Qt.AlignVCenter,
-                         metrics.elidedText(row.name, Qt.ElideMiddle, textRect.width()))
-        painter.setPen(QColor("#8a95a8"))
-        painter.drawText(textRect.translated(0, 15), Qt.AlignLeft | Qt.AlignVCenter, formatExactBytes(row.size))
+            drawStar(painter, cell)
+        if selected:
+            painter.setPen(QPen(Theme.color("accent"), 3))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(QRectF(cell).adjusted(1.5, 1.5, -1.5, -1.5), TILE_RADIUS, TILE_RADIUS)
+        elif hovered:
+            painter.setPen(QPen(Theme.color("borderStrong"), 1))
+            painter.drawRoundedRect(QRectF(cell).adjusted(0.5, 0.5, -0.5, -0.5), TILE_RADIUS, TILE_RADIUS)
         painter.restore()
 
 
@@ -462,7 +572,9 @@ class GridView(QListView):
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setMouseTracking(True)
-        self.setSpacing(2)
+        self.setSpacing(0)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setViewportMargins(8, 8, 0, 0)
         self.gridDelegate = GridDelegate(broker, self)
         self.setItemDelegate(self.gridDelegate)
         enableDragOut(self)
@@ -479,7 +591,7 @@ class GridView(QListView):
     def setTileSize(self, tile: int) -> None:
         tile = max(GRID_MIN, min(GRID_MAX, tile))
         self.gridDelegate.tile = tile
-        self.setGridSize(QSize(tile + 12, tile + TEXT_BAND))
+        self.setGridSize(QSize(tile + TILE_GAP, tile + TILE_GAP))
         self.verticalScrollBar().setSingleStep(max(20, tile // 3))
         self.scheduleDelayedItemsLayout()
         self.viewport().update()
@@ -540,3 +652,145 @@ class GridView(QListView):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.prefetchTimer.start()
+
+
+class TimelineStrip(QWidget):
+    """Bottom filmstrip scrubber over the current list (scope + filter + sort) with date markers.
+
+    Lazy by design: only about width / 44 evenly spaced rows are read and drawn,
+    using cached / on-disk thumbnails or lowest-priority photo requests, so a
+    500k-file library costs the same as a 50-file one. Click or drag to scrub.
+    """
+
+    rowPicked = Signal(int)
+    THUMB, GAP, MARGIN = 40, 4, 12
+
+    def __init__(self, model: FileTableModel, broker: ThumbBroker, parent=None):
+        super().__init__(parent)
+        self.model = model
+        self.broker = broker
+        self.samples: list[int] = []
+        self.currentRow = -1
+        self.lastPicked = -1
+        self.setFixedHeight(80)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Timeline: click or drag to scrub through the current list")
+        self.resampleTimer = QTimer(self)
+        self.resampleTimer.setSingleShot(True)
+        self.resampleTimer.setInterval(120)
+        self.resampleTimer.timeout.connect(self.resample)
+        for signal in (model.modelReset, model.rowsRemoved, model.rowsInserted):
+            signal.connect(self.resampleTimer.start)
+        broker.thumbReady.connect(self.onThumbReady)
+
+    def slotCount(self) -> int:
+        return max(1, (self.width() - 2 * self.MARGIN + self.GAP) // (self.THUMB + self.GAP))
+
+    def resample(self) -> None:
+        total = self.model.rowCount()
+        slots = self.slotCount()
+        if total <= slots:
+            self.samples = list(range(total))
+        else:
+            self.samples = sorted({round(i * (total - 1) / (slots - 1)) for i in range(slots)}) if slots > 1 else [0]
+        self.broker.stripIds = {fid for fid in (self.model.fileId(r) for r in self.samples) if fid is not None}
+        self.update()
+
+    def onThumbReady(self, fileId: int) -> None:
+        if self.isVisible() and fileId in self.broker.stripIds:
+            self.update()
+
+    def setCurrentRow(self, row: int) -> None:
+        if row != self.currentRow:
+            self.currentRow = row
+            self.update()
+
+    def sampleRect(self, slot: int) -> QRect:
+        return QRect(self.MARGIN + slot * (self.THUMB + self.GAP), 9, self.THUMB, self.THUMB)
+
+    def activeSlot(self) -> int:
+        """Slot whose span of rows contains the current row."""
+        active = -1
+        for slot, row in enumerate(self.samples):
+            if row <= self.currentRow:
+                active = slot
+        return active
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.fillRect(self.rect(), Theme.color("surface"))
+        painter.setPen(QPen(Theme.color("border"), 1))
+        painter.drawLine(0, 0, self.width(), 0)
+        if not self.samples:
+            painter.setPen(Theme.color("textFaint"))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Timeline appears when the current view has files")
+            return
+        font = QFont(self.font())
+        font.setPointSizeF(8)
+        active = self.activeSlot()
+        lastLabel, lastLabelX = "", -1000
+        for slot, rowIndex in enumerate(self.samples):
+            rect = self.sampleRect(slot)
+            row = self.model.rowAt(rowIndex)
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(rect), 6, 6)
+            painter.setClipPath(clip)
+            painter.fillRect(rect, Theme.color("tile"))
+            pix = self.broker.stripPixmap(row) if row is not None else None
+            if pix is not None and not pix.isNull():
+                drawCropped(painter, rect, pix)
+            painter.setClipping(False)
+            if row is not None and row.status in STATUS_DOT_TOKENS:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(Theme.color(STATUS_DOT_TOKENS[row.status]))
+                painter.drawEllipse(QPoint(rect.right() - 5, rect.top() + 5), 3, 3)
+                painter.setBrush(Qt.NoBrush)
+            if slot == active:
+                painter.setPen(QPen(Theme.color("accent"), 2))
+                painter.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), 6, 6)
+            if row is not None:
+                label = time.strftime("%b %d", time.localtime(row.mtime)) if row.mtime else ""
+                if label and label != lastLabel and rect.left() - lastLabelX >= 50:
+                    painter.setFont(font)
+                    painter.setPen(Theme.color("textMuted"))
+                    painter.drawText(QRect(rect.left() - 4, rect.bottom() + 5, 60, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+                    painter.setPen(QPen(Theme.color("borderStrong"), 1))
+                    painter.drawLine(rect.left(), rect.bottom() + 3, rect.left(), rect.bottom() + 6)
+                    lastLabel, lastLabelX = label, rect.left()
+
+    def rowAtX(self, x: int) -> int:
+        total = self.model.rowCount()
+        if total == 0:
+            return -1
+        span = max(1, self.slotCount() * (self.THUMB + self.GAP) - self.GAP)
+        if total <= self.slotCount():
+            slot = (x - self.MARGIN) // (self.THUMB + self.GAP)
+            return max(0, min(total - 1, slot))
+        fraction = min(1.0, max(0.0, (x - self.MARGIN) / span))
+        return round(fraction * (total - 1))
+
+    def pick(self, x: int) -> None:
+        row = self.rowAtX(x)
+        if row >= 0 and row != self.lastPicked:
+            self.lastPicked = row
+            self.rowPicked.emit(row)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.lastPicked = -1
+            self.pick(int(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.LeftButton:
+            self.pick(int(event.position().x()))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.resampleTimer.start()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.resampleTimer.start()

@@ -51,8 +51,9 @@ def window(app, tmp_path: Path, monkeypatch):
 def testInitialListAndCounts(window):
     win, db, folderId, root = window
     assert win.model.rowCount() == 12
-    assert "Media 12" in win.scopeCountsLabel.text()
-    assert "Other 1" in win.scopeCountsLabel.text()
+    assert "12 Media" in win.scopeCountsLabel.text()
+    assert "1 Other" in win.scopeCountsLabel.text()
+    assert "13 Total" in win.scopeCountsLabel.text()
 
 
 def testScopeAndBreadcrumb(window, app):
@@ -168,3 +169,91 @@ def testBreakdownStrip(window):
     from UI.MainWindow import BreakdownDialog
     dialog = BreakdownDialog("scope", db.extensionBreakdown(None, None))
     dialog.deleteLater()
+
+
+def testChipCountsFollowTriage(window, app):
+    win, db, folderId, root = window
+    assert win.tabBar.tabText(0) == "All (12)" and win.tabBar.tabText(6) == "Other (1)"
+    win.setCurrentRow(0)
+    win.runAction("delete")
+    win.runAction("keep")
+    win.runAction("star")
+    assert win.tabBar.tabText(0) == "All (11)"
+    assert win.tabBar.tabText(1) == "Unreviewed (10)"
+    assert win.tabBar.tabText(2) == "Keep (1)"
+    assert win.tabBar.tabText(3) == "Queue Delete (1)"
+    assert win.tabBar.tabText(5) == "Starred (1)"
+    assert not win.tabBar.chips[4].isVisibleTo(win)  # Dupes chip only appears once duplicates exist
+    assert "Purge Queue (1)" in win.purgeButton.text()
+
+
+def testThemeToggleRepaintsAndPersists(window, app, tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from UI import Theme
+    win, db, folderId, root = window
+    win.settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)  # never touch the real profile
+    win.setTheme(Theme.THEME_LIGHT)
+    assert Theme.currentTheme() == Theme.THEME_LIGHT
+    assert Theme.PALETTES[Theme.THEME_LIGHT]["surface"] in app.styleSheet()
+    assert win.themeButtons[Theme.THEME_LIGHT].isChecked()
+    assert win.settings.value("theme") == Theme.THEME_LIGHT
+    win.setViewMode("grid")
+    win.grid.grab()  # paints every tile path with the light palette
+    win.setTheme(Theme.THEME_DARK)
+    assert Theme.PALETTES[Theme.THEME_DARK]["surface"] in app.styleSheet()
+
+
+def testDropTilesOnBucketMovesThem(window, app, tmp_path):
+    from UI.SidebarTree import BucketTree
+    win, db, folderId, root = window
+    target = tmp_path / "Sorted"
+    target.mkdir()
+    db.addBucket("Sorted", str(target))
+    win.sidebar.reloadBuckets()
+    fileId = win.model.fileId(0)
+    source = db.getRow(fileId).path
+
+    class FakeDrop:
+        def __init__(self, mime):
+            self.mime = mime
+
+        def mimeData(self):
+            return self.mime
+
+    assert BucketTree.droppedIds(FakeDrop(win.model.mimeData([win.model.index(0, 0)]))) == [fileId]
+    win.sidebar.filesDroppedOnBucket.emit(str(target), [fileId])
+    win.pool.waitForDone(5000)
+    app.processEvents()
+    assert not os.path.exists(source)
+    assert (target / os.path.basename(source)).exists()
+
+
+def testTimelineStripSamplesAndScrubs(window, app):
+    win, db, folderId, root = window
+    win.setViewMode("grid")
+    strip = win.filmstrip
+    strip.resize(12 * 2 + 5 * 44, 80)  # room for 5 samples
+    strip.resample()
+    total = win.model.rowCount()
+    assert strip.samples[0] == 0 and strip.samples[-1] == total - 1 and len(strip.samples) == 5
+    assert len(win.broker.stripIds) == 5
+    strip.grab()
+    picked = []
+    strip.rowPicked.connect(picked.append)
+    strip.pick(strip.width() - 1)
+    assert picked == [total - 1]
+    assert win.currentFileId() == win.model.fileId(total - 1)
+
+
+def testInspectorRows(window, app):
+    win, db, folderId, root = window
+    win.setCurrentRow(0)
+    fields = win.inspector.fields
+    assert fields["type"].text() == "JPEG Image (image/jpeg)"
+    assert fields["size"].text().endswith(" B)")
+    assert fields["status"].text() == "Unreviewed"
+    win.inspector.pool.waitForDone(5000)
+    app.processEvents()
+    assert fields["taken"].text() == "—"  # generated JPEGs carry no EXIF capture date
+    assert win.inspector.histogram.channels is not None and len(win.inspector.histogram.channels) == 3

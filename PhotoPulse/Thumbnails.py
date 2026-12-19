@@ -339,12 +339,9 @@ def generateThumb(path: str, kind: str, size: int, mtime: float, root: str | Non
         return result.thumbPath, 0, 0
     from PIL import Image, ImageOps
 
-    if os.path.splitext(path)[1].lower() in (".heic", ".heif", ".avif"):
-        try:
-            import pillow_heif
-            pillow_heif.register_heif_opener()
-        except ImportError:
-            return None, 0, 0
+    heif = os.path.splitext(path)[1].lower() in HEIF_EXTS
+    if heif and not registerHeif():
+        return heifFallbackThumb(path, out, edge)
     try:
         with Image.open(path) as img:
             srcW, srcH = img.size
@@ -364,7 +361,31 @@ def generateThumb(path: str, kind: str, size: int, mtime: float, root: str | Non
             os.replace(tmp, out)
             return str(out), srcW, srcH
     except Exception:  # noqa: BLE001 - corrupt/unsupported images must never crash a worker
-        return None, 0, 0
+        return heifFallbackThumb(path, out, edge) if heif else (None, 0, 0)
+
+
+HEIF_EXTS = frozenset({".heic", ".heif", ".avif"})
+
+
+def registerHeif() -> bool:
+    """Teach Pillow to open HEIC/HEIF/AVIF (pillow-heif). False when the package is missing."""
+    try:
+        import pillow_heif
+    except ImportError:
+        return False
+    pillow_heif.register_heif_opener()
+    return True
+
+
+def heifFallbackThumb(path: str, out: Path, edge: int = THUMB_SIZE) -> tuple[str | None, int, int]:
+    """HEIC without pillow-heif (or a file it rejects): Windows shell (HEIF extension) first, then ffmpeg."""
+    if out.exists():
+        return str(out), 0, 0
+    image = shellThumbnail(path, edge, cacheOnly=True) or shellThumbnail(path, edge, cacheOnly=False)
+    if image is not None:
+        return saveThumbImage(image, out, edge), 0, 0
+    state, _error = ffmpegPosterFrame(path, out, 0.0, edge)
+    return (str(out), 0, 0) if state == STATE_OK else (None, 0, 0)
 
 
 def getRssBytes() -> int:

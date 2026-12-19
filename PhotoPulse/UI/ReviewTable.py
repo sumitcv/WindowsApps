@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from Actions import formatBytes, formatExactBytes, formatTime
 from DB import STATUS_DELETE, STATUS_KEEP, FileRow, PhotoDB
+from UI import Theme
 
 ROLE_FILE_ID = Qt.UserRole + 10
 ROLE_ROW = Qt.UserRole + 11
@@ -31,7 +32,8 @@ COLUMNS = [
 COLUMN_KEYS = [c[0] for c in COLUMNS]
 COMPACT_COLUMNS = {"name", "status", "starred", "sizeExact"}
 SORT_KEY_FOR_COLUMN = {"sizeExact": "size", "dupGroup": "name"}
-STATUS_COLORS = {STATUS_KEEP: QColor("#3ccf7a"), STATUS_DELETE: QColor("#ff6b78")}
+STATUS_COLORS = {STATUS_KEEP: QColor("#22C55E"), STATUS_DELETE: QColor("#EF4444")}  # readable on light and dark
+MIME_FILE_IDS = "application/x-photopulse-file-ids"  # internal drag payload (drop on a Segregate bucket = move)
 STATUS_LABELS = {"unreviewed": "—", STATUS_KEEP: "Keep", STATUS_DELETE: "Delete"}
 
 
@@ -132,17 +134,19 @@ class FileTableModel(QAbstractTableModel):
 
     # ------------------------------------------------------- drag to other apps
     def mimeTypes(self) -> list[str]:
-        return ["text/uri-list"]
+        return ["text/uri-list", MIME_FILE_IDS]
 
     def mimeData(self, indexes) -> QMimeData:
         """File URLs for the dragged rows, so Explorer / chat apps / editors receive real files (copy)."""
         mime = QMimeData()
-        urls = []
+        urls, ids = [], []
         for row in sorted({i.row() for i in indexes}):
             fileRow = self.rowAt(row)
             if fileRow is not None and os.path.exists(fileRow.path):
                 urls.append(QUrl.fromLocalFile(fileRow.path))
+                ids.append(str(fileRow.id))
         mime.setUrls(urls)
+        mime.setData(MIME_FILE_IDS, ",".join(ids).encode("ascii"))
         return mime
 
     def supportedDragActions(self):
@@ -167,9 +171,9 @@ class FileTableModel(QAbstractTableModel):
             if key == "status":
                 return STATUS_COLORS.get(row.status)
             if key == "starred" and row.starred:
-                return QColor("#f2c94c")
+                return Theme.color("star")
             if key in ("folder", "sha256", "mtime", "dupGroup"):
-                return QColor("#8a95a8")
+                return Theme.color("textMuted")
         if role == Qt.TextAlignmentRole and key in ("size", "sizeExact", "dims", "dupGroup"):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.TextAlignmentRole and key == "starred":
@@ -287,9 +291,9 @@ class ListItemDelegate(QStyledItemDelegate):
         painter.save()
         rect = option.rect
         if option.state & QStyle.State_Selected:
-            painter.fillRect(rect, QColor("#24406e"))
+            painter.fillRect(rect, Theme.color("selection"))
         elif option.state & QStyle.State_MouseOver:
-            painter.fillRect(rect, QColor("#1a2029"))
+            painter.fillRect(rect, Theme.color("cardHover"))
         if row is not None:
             bar = STATUS_COLORS.get(row.status)
             if bar is not None:
@@ -299,10 +303,10 @@ class ListItemDelegate(QStyledItemDelegate):
             sizeWidth = metrics.horizontalAdvance(sizeText) + 10
             nameRect = rect.adjusted(10, 0, -sizeWidth, 0)
             prefix = "★ " if row.starred else ""
-            painter.setPen(QPen(QColor("#d7dce4")))
+            painter.setPen(QPen(Theme.color("text")))
             painter.drawText(nameRect, Qt.AlignVCenter | Qt.AlignLeft,
                              metrics.elidedText(prefix + row.name, Qt.ElideMiddle, nameRect.width()))
-            painter.setPen(QPen(QColor("#8a95a8")))
+            painter.setPen(QPen(Theme.color("textMuted")))
             painter.drawText(rect.adjusted(0, 0, -8, 0), Qt.AlignVCenter | Qt.AlignRight, sizeText)
         painter.restore()
 

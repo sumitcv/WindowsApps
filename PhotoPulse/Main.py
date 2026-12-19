@@ -17,18 +17,12 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 
-def loadStyleSheet() -> str:
-    path = APP_DIR / "UI" / "Theme.qss"
-    return path.read_text(encoding="utf-8") if path.exists() else ""
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PhotoPulse")
     parser.add_argument("--db", help="SQLite database path (default %%APPDATA%%\\PhotoPulse\\photopulse.db)")
     args = parser.parse_args(argv)
 
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
-    from PySide6.QtGui import QColor, QPalette
     from PySide6.QtWidgets import QApplication
 
     from DB import PhotoDB
@@ -38,15 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("PhotoPulse")
     app.setOrganizationName("PhotoPulse")
     app.setStyle("Fusion")  # neutral base so the QSS fully controls the look (no legacy Win95/XP chrome)
-    palette = QPalette()
-    for role, color in ((QPalette.Window, "#101318"), (QPalette.Base, "#101318"), (QPalette.AlternateBase, "#12161c"),
-                        (QPalette.Text, "#d7dce4"), (QPalette.WindowText, "#d7dce4"), (QPalette.Button, "#1d232d"),
-                        (QPalette.ButtonText, "#d7dce4"), (QPalette.Highlight, "#24406e"),
-                        (QPalette.HighlightedText, "#ffffff"), (QPalette.ToolTipBase, "#1d232d"),
-                        (QPalette.ToolTipText, "#d7dce4"), (QPalette.PlaceholderText, "#5a6474")):
-        palette.setColor(role, QColor(color))
-    app.setPalette(palette)
-    app.setStyleSheet(loadStyleSheet())
+    # Light / Dark theme (persisted in QSettings) is applied by MainWindow before it builds any widget
 
     db = PhotoDB(args.db) if args.db else PhotoDB()
     window = MainWindow(db)

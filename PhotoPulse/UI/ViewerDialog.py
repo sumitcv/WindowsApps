@@ -72,7 +72,22 @@ def decodeImage(path: str, maxEdge: int) -> QImage:
         image = reader.read()
         if not image.isNull():
             return image
-    return pillowDecode(path, maxEdge)
+    image = pillowDecode(path, maxEdge)
+    if image.isNull() and ext in HEIF_EXTS:
+        image = shellDecode(path, maxEdge)
+    return image
+
+
+def shellDecode(path: str, maxEdge: int) -> QImage:
+    """HEIC without pillow-heif: let the Windows HEIF extension render it (capped at 2560 px)."""
+    import Thumbnails
+
+    picture = Thumbnails.shellThumbnail(path, min(maxEdge, 2560), cacheOnly=False)
+    if picture is None:
+        return QImage()
+    picture = picture.convert("RGBA")
+    data = picture.tobytes("raw", "RGBA")
+    return QImage(data, picture.width, picture.height, picture.width * 4, QImage.Format_RGBA8888).copy()
 
 
 class DecodeSignals(QObject):
@@ -283,6 +298,7 @@ class ViewerDialog(QDialog):
     def __init__(self, broker: ThumbBroker, parent=None):
         super().__init__(parent)
         self.setWindowTitle("PhotoPulse Viewer")
+        self.setObjectName("Lightbox")
         self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
         self.setModal(False)
         self.resize(1400, 900)
@@ -325,7 +341,7 @@ class ViewerDialog(QDialog):
     # ------------------------------------------------------------------ build
     def buildTopBar(self) -> QWidget:
         bar = QWidget()
-        bar.setObjectName("SidebarPanel")
+        bar.setObjectName("ViewerBar")
         row = QHBoxLayout(bar)
         row.setContentsMargins(12, 8, 12, 8)
         self.badge = QLabel("")

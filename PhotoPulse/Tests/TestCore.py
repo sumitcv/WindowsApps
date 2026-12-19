@@ -423,3 +423,77 @@ def testExtensionBreakdownAndCategories(library):
     assert sub == {"Images": 1, "Videos": 1, "Programs": 1}
     assert Scanner.categoryFor("other", ".docx") == "Documents"
     assert Scanner.categoryFor("other", ".xyz") == "Other"
+
+
+def makeMp4(path: Path, created: int, timescale: int, duration: int) -> Path:
+    """Minimal ftyp + moov/mvhd (version 0) file: enough for the header readers."""
+    def box(kind: bytes, payload: bytes) -> bytes:
+        return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+    mvhd = (b"\x00\x00\x00\x00" + created.to_bytes(4, "big") + created.to_bytes(4, "big")
+            + timescale.to_bytes(4, "big") + duration.to_bytes(4, "big") + b"\x00" * 80)
+    path.write_bytes(box(b"ftyp", b"isom\x00\x00\x02\x00isom") + box(b"moov", box(b"mvhd", mvhd)))
+    return path
+
+
+def testMp4CreationTimeAndDuration(tmp_path):
+    epoch = 1_792_800_000
+    clip = makeMp4(tmp_path / "clip.mp4", epoch + Scanner.MP4_EPOCH_OFFSET, 1000, 78_500)
+    assert Scanner.mp4Duration(str(clip)) == 78.5
+    assert Scanner.mp4CreationTime(str(clip)) == epoch
+    assert Scanner.readDateTaken(str(clip), "video") == epoch
+    blank = makeMp4(tmp_path / "blank.mov", 0, 600, 600)
+    assert Scanner.mp4CreationTime(str(blank)) is None  # zero creation time = unknown, not 1904
+
+
+def testReadDateTakenFromExif(tmp_path):
+    from PIL import Image
+    photo = tmp_path / "exif.jpg"
+    exif = Image.Exif()
+    exif[Scanner.EXIF_DATETIME] = "2020:01:01 00:00:00"
+    exif.get_ifd(Scanner.EXIF_IFD)[Scanner.EXIF_DATETIME_ORIGINAL] = "2026:10:24 14:32:05"
+    Image.new("RGB", (8, 8)).save(photo, exif=exif)
+    import time as timeModule
+    assert Scanner.readDateTaken(str(photo), "photo") == timeModule.mktime((2026, 10, 24, 14, 32, 5, 0, 0, -1))
+    plain = tmp_path / "plain.jpg"
+    Image.new("RGB", (8, 8)).save(plain)
+    assert Scanner.readDateTaken(str(plain), "photo") is None
+
+
+def testTypeLabels():
+    assert Scanner.typeLabel("a.JPG", "photo") == "JPEG Image (image/jpeg)"
+    assert Scanner.typeLabel("b.heic", "photo") == "HEIC Image (image/heic)"
+    assert Scanner.typeLabel("c.mov", "video") == "MOV Video (video/quicktime)"
+
+
+def testTabCounts(library):
+    db, folderId, _, _ = library
+    scan(db, folderId)
+    ids = db.queryFileIds(folderId, None, "all", "media")
+    Actions.setStatus(db, ids[:2], "keep")
+    Actions.toggleStar(db, ids[:1])
+    counts = db.tabCounts(folderId, None)
+    assert counts == {"keep": 2, "starred": 1, "dupes": 0}
+    assert db.tabCounts(None, None)["keep"] == 2
+
+
+def testThemeTemplatesResolveEveryToken():
+    import re
+    from UI import Theme
+    for name in Theme.PALETTES:
+        sheet = Theme.styleSheet(name)
+        assert not re.findall(r"@[A-Za-z]+", sheet), name
+        assert Theme.PALETTES[name]["surface"] in sheet
+    assert set(Theme.PALETTES[Theme.THEME_DARK]) == set(Theme.PALETTES[Theme.THEME_LIGHT])
+
+
+def testHeifFallbackUsesShellThenFfmpeg(tmp_path, monkeypatch):
+    from PIL import Image
+    calls = []
+    monkeypatch.setattr(Thumbnails, "registerHeif", lambda: False)
+    monkeypatch.setattr(Thumbnails, "shellThumbnail",
+                        lambda path, edge, cacheOnly: calls.append(cacheOnly) or (Image.new("RGB", (40, 30)) if not cacheOnly else None))
+    src = tmp_path / "phone.heic"
+    src.write_bytes(b"not really heic")
+    out, _w, _h = Thumbnails.generateThumb(str(src), "photo", 15, 1.0, str(tmp_path / "thumbs"))
+    assert out is not None and os.path.exists(out) and calls == [True, False]

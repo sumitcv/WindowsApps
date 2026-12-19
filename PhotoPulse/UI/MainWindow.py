@@ -10,8 +10,9 @@ from typing import Callable
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QDialog, QPushButton, QTreeWidget, QTreeWidgetItem, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar,
-    QSizePolicy, QSlider, QSplitter, QStackedWidget, QTabBar, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QProgressBar, QPushButton, QSlider, QSplitter, QStackedWidget, QToolButton, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import Actions
@@ -19,16 +20,20 @@ import Duplicates
 import Scanner
 import Thumbnails
 from DB import STATUS_DELETE, STATUS_KEEP, STATUS_UNREVIEWED, PhotoDB, ScopeCounts
-from UI.GridView import GRID_DEFAULT, GRID_MAX, GRID_MIN, GridView, ThumbBroker
+from UI import Theme
+from UI.GridView import GRID_DEFAULT, GRID_MAX, GRID_MIN, GridView, ThumbBroker, TimelineStrip
 from UI.Inspector import Inspector
 from UI.PurgeDialog import PurgeDialog
 from UI.ReviewTable import CompactView, DetailsView, FileTableModel, ListModeView
 from UI.SidebarTree import SidebarTree
 from UI.ViewerDialog import ViewerDialog
 
-TABS = [("all", "All"), (STATUS_UNREVIEWED, "Unreviewed"), (STATUS_KEEP, "Keep"), (STATUS_DELETE, "Delete"),
+TABS = [("all", "All"), (STATUS_UNREVIEWED, "Unreviewed"), (STATUS_KEEP, "Keep"), (STATUS_DELETE, "Queue Delete"),
         ("dupes", "Dupes"), ("starred", "Starred"), ("other", "Other")]
-VIEW_MODES = [("details", "Details"), ("list", "List"), ("compact", "Compact"), ("grid", "Grid")]
+TAB_DUPES = 4
+VIEW_MODES = [("grid", "▦  Grid", "Thumbnail grid (size slider)"),
+              ("compact", "☰  Compact", "Dense rows: name, exact size, status"),
+              ("details", "≣  Details", "All columns, sortable")]
 MEMORY_POLL_MS = 2000
 BADGE_POLL_MS = 5000
 
@@ -104,6 +109,89 @@ class BreakdownDialog(QDialog):
         layout.addWidget(close, 0, Qt.AlignRight)
 
 
+class ChipBar(QWidget):
+    """Filter chips with the small QTabBar API the window uses (currentIndex / setTabText / currentChanged)."""
+
+    currentChanged = Signal(int)
+
+    def __init__(self, labels: list[str], parent=None):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.chips: list[QPushButton] = []
+        for index, label in enumerate(labels):
+            chip = QPushButton(label)
+            chip.setObjectName("Chip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            self.group.addButton(chip, index)
+            row.addWidget(chip)
+            self.chips.append(chip)
+        self.current = 0
+        self.chips[0].setChecked(True)
+        self.group.idClicked.connect(self.setCurrentIndex)
+
+    def count(self) -> int:
+        return len(self.chips)
+
+    def currentIndex(self) -> int:
+        return self.current
+
+    def setCurrentIndex(self, index: int) -> None:
+        if not 0 <= index < len(self.chips):
+            return
+        self.chips[index].setVisible(True)
+        self.chips[index].setChecked(True)
+        if index != self.current:
+            self.current = index
+            self.currentChanged.emit(index)
+
+    def tabText(self, index: int) -> str:
+        return self.chips[index].text()
+
+    def setTabText(self, index: int, text: str) -> None:
+        self.chips[index].setText(text)
+
+    def setChipVisible(self, index: int, visible: bool) -> None:
+        self.chips[index].setVisible(visible or index == self.current)
+
+
+def makeSegmented(items: list[tuple[str, str, str]], onPick: Callable[[str], None]) -> tuple[QFrame, dict]:
+    """Pill-shaped segmented control; returns (frame, {key: button})."""
+    frame = QFrame()
+    frame.setObjectName("Segmented")
+    row = QHBoxLayout(frame)
+    row.setContentsMargins(3, 3, 3, 3)
+    row.setSpacing(2)
+    group = QButtonGroup(frame)
+    group.setExclusive(True)
+    buttons: dict[str, QToolButton] = {}
+    for key, text, tip in items:
+        button = QToolButton()
+        button.setObjectName("Segment")
+        button.setText(text)
+        button.setToolTip(tip)
+        button.setCheckable(True)
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda _=False, k=key: onPick(k))
+        group.addButton(button)
+        row.addWidget(button)
+        buttons[key] = button
+    frame.group = group
+    return frame, buttons
+
+
+def checkSegment(frame: QFrame, buttons: dict, key: str | None) -> None:
+    """Check *key* (or nothing, for a mode the control does not list)."""
+    frame.group.setExclusive(False)
+    for name, button in buttons.items():
+        button.setChecked(name == key)
+    frame.group.setExclusive(True)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, db: PhotoDB):
         super().__init__()
@@ -125,12 +213,13 @@ class MainWindow(QMainWindow):
         self.autoScanPending = False
         self.setWindowTitle("PhotoPulse")
         self.resize(1600, 960)
+        self.themeName = Theme.applyTheme(QApplication.instance(), str(self.settings.value("theme", Theme.DEFAULT_THEME)))
 
         budget = int(self.settings.value("pixmapCacheBytes", Thumbnails.PIXMAP_CACHE_DEFAULT))
         self.broker = ThumbBroker(db, budget, self)
         self.model = FileTableModel(db, self)
 
-        self.buildToolbar()
+        self.header = self.buildHeader()
         self.buildCentral()
         self.model.sortRequested.connect(self.onSortRequested)  # after views exist: their headers emit on setup
         self.buildStatusBar()
@@ -153,77 +242,158 @@ class MainWindow(QMainWindow):
         geometry = self.settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        self.setViewMode(str(self.settings.value("viewMode", "details")))
+        self.setViewMode(str(self.settings.value("viewMode", "grid")))
+        checkSegment(self.themeFrame, self.themeButtons, self.themeName)
         self.refreshList()
         QTimer.singleShot(300, self.maybeAutoScan)  # startup scope is "All": indexes every never-scanned folder
 
     # ================================================================= build
-    def buildToolbar(self) -> None:
-        bar = QToolBar("Main")
-        bar.setMovable(False)
-        bar.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.addToolBar(bar)
-        self.scanAction = bar.addAction("Scan", lambda: self.startScan(self.foldersInScope()))
-        self.scanAction.setToolTip("Scan watched folders in scope for new / changed files (adds deltas)")
-        self.autoScanAction = bar.addAction("Auto-scan on select")
+    def buildHeader(self) -> QWidget:
+        """Row 1: status + breadcrumb + counts + primary actions.  Row 2: filter chips + view controls."""
+        header = QWidget()
+        header.setObjectName("Header")
+        outer = QVBoxLayout(header)
+        outer.setContentsMargins(18, 12, 18, 10)
+        outer.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        titleColumn = QVBoxLayout()
+        titleColumn.setSpacing(5)
+        crumbLine = QHBoxLayout()
+        crumbLine.setSpacing(6)
+        self.statusDot = QLabel("●")
+        self.statusDot.setObjectName("StatusDot")
+        crumbLine.addWidget(self.statusDot)
+        self.crumbBox = QHBoxLayout()
+        self.crumbBox.setSpacing(0)
+        crumbLine.addLayout(self.crumbBox)
+        crumbLine.addStretch(1)
+        titleColumn.addLayout(crumbLine)
+        countsLine = QHBoxLayout()
+        countsLine.setSpacing(8)
+        self.scopeCountsLabel = QLabel("")
+        self.scopeCountsLabel.setObjectName("CountsPill")
+        self.scopeCountsLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        countsLine.addWidget(self.scopeCountsLabel)
+        self.breakdownLabel = QLabel("")
+        self.breakdownLabel.setObjectName("Muted")
+        self.breakdownLabel.setTextFormat(Qt.RichText)
+        countsLine.addWidget(self.breakdownLabel)
+        breakdownButton = QToolButton()
+        breakdownButton.setObjectName("BreakdownLink")
+        breakdownButton.setText("File types ▸")
+        breakdownButton.setToolTip("Every file type in this folder with counts and exact sizes")
+        breakdownButton.clicked.connect(self.showBreakdown)
+        countsLine.addWidget(breakdownButton)
+        countsLine.addStretch(1)
+        titleColumn.addLayout(countsLine)
+        top.addLayout(titleColumn, 1)
+
+        self.searchEdit = QLineEdit()
+        self.searchEdit.setPlaceholderText("Search name…   Ctrl+F")
+        self.searchEdit.setClearButtonEnabled(True)
+        self.searchEdit.setFixedWidth(210)
+        self.searchEdit.textChanged.connect(lambda _t: self.searchTimer.start())
+        top.addWidget(self.searchEdit)
+        self.themeFrame, self.themeButtons = makeSegmented(
+            [(Theme.THEME_LIGHT, "☀  Light", "Crisp Studio light theme"),
+             (Theme.THEME_DARK, "☾  Dark", "Slate dark theme")], self.setTheme)
+        top.addWidget(self.themeFrame)
+        addButton = QPushButton("＋  Add Folder")
+        addButton.setToolTip("Watch folders on any drive (Ctrl/Shift-click to pick several)")
+        addButton.clicked.connect(lambda: self.sidebar.addFolder())
+        top.addWidget(addButton)
+        self.scanButton = QPushButton("⟳  Scan Drive")
+        self.scanButton.setObjectName("Primary")
+        self.scanButton.setToolTip("Scan the folders in scope for new / changed files (metadata only, adds deltas)")
+        self.scanButton.clicked.connect(lambda: self.startScan(self.foldersInScope()))
+        top.addWidget(self.scanButton)
+        self.purgeButton = QPushButton("Purge Queue")
+        self.purgeButton.setObjectName("DangerOutline")
+        self.purgeButton.setToolTip("Two-step purge of queued files to the Recycle Bin (CSV/JSON audit)")
+        self.purgeButton.clicked.connect(self.openPurge)
+        top.addWidget(self.purgeButton)
+        overflow = QToolButton()
+        overflow.setObjectName("Overflow")
+        overflow.setText("⋮")
+        overflow.setToolTip("More: duplicates, reconcile, filters, histogram")
+        overflow.setPopupMode(QToolButton.InstantPopup)
+        overflow.setMenu(self.buildOverflowMenu())
+        top.addWidget(overflow)
+        outer.addLayout(top)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        self.tabBar = ChipBar([label for _, label in TABS])
+        self.tabBar.currentChanged.connect(self.onTabChanged)
+        filters.addWidget(self.tabBar)
+        self.otherHint = QLabel("Non-media: Open in Explorer (E) or Move (M) · never triaged or purged")
+        self.otherHint.setObjectName("Muted")
+        self.otherHint.setVisible(False)
+        filters.addWidget(self.otherHint)
+        filters.addStretch(1)
+        self.viewFrame, self.viewButtons = makeSegmented(VIEW_MODES, self.setViewMode)
+        filters.addWidget(self.viewFrame)
+        self.sizeSlider = QSlider(Qt.Horizontal)
+        self.sizeSlider.setRange(GRID_MIN, GRID_MAX)
+        self.sizeSlider.setValue(int(self.settings.value("gridSize", GRID_DEFAULT)))
+        self.sizeSlider.setFixedWidth(120)
+        self.sizeSlider.setToolTip("Thumbnail size")
+        self.sizeSlider.valueChanged.connect(lambda v: self.grid.setTileSize(v))
+        filters.addWidget(self.sizeSlider)
+        self.autoScanAction = QAction("Auto-Scan", self)
         self.autoScanAction.setCheckable(True)
         self.autoScanAction.setChecked(str(self.settings.value("autoScanOnSelect", "true")).lower() == "true")
         self.autoScanAction.setToolTip(
             "When you select a folder that has never been indexed, read its file list and sizes automatically.\n"
             "Metadata only: thumbnails are still made on demand as tiles scroll into view.")
         self.autoScanAction.toggled.connect(self.onAutoScanToggled)
-        dupButton = QToolButton()
-        dupButton.setText("Duplicates")
-        dupButton.setPopupMode(QToolButton.MenuButtonPopup)
-        dupMenu = QMenu(dupButton)
-        dupMenu.addAction("Find duplicates (size → partial → SHA-256)", self.startDuplicateScan)
-        dupMenu.addAction("Queue extras for delete (keep one per group)", self.queueDuplicateExtras)
-        dupButton.setMenu(dupMenu)
-        dupButton.clicked.connect(self.startDuplicateScan)
-        bar.addWidget(dupButton)
-        self.reconcileAction = bar.addAction("Reconcile", self.startReconcile)
-        self.reconcileAction.setToolTip("Prune vanished files and rebuild counters from the database")
-        self.purgeAction = bar.addAction("Purge…", self.openPurge)
-        self.purgeAction.setToolTip("Two-step purge of queued files to the Recycle Bin")
-        self.cancelAction = bar.addAction("Cancel", self.cancelTasks)
-        self.cancelAction.setEnabled(False)
-        bar.addSeparator()
-
-        self.viewGroup = QActionGroup(self)
-        self.viewGroup.setExclusive(True)
-        self.viewActions: dict[str, QAction] = {}
-        for key, label in VIEW_MODES:
-            action = bar.addAction(label, lambda k=key: self.setViewMode(k))
-            action.setCheckable(True)
-            self.viewGroup.addAction(action)
-            self.viewActions[key] = action
-        self.sizeSlider = QSlider(Qt.Horizontal)
-        self.sizeSlider.setRange(GRID_MIN, GRID_MAX)
-        self.sizeSlider.setValue(int(self.settings.value("gridSize", GRID_DEFAULT)))
-        self.sizeSlider.setFixedWidth(140)
-        self.sizeSlider.setToolTip("Thumbnail size")
-        self.sizeSlider.valueChanged.connect(lambda v: self.grid.setTileSize(v))
-        bar.addWidget(self.sizeSlider)
-        self.videoThumbsAction = bar.addAction("Pause Video Thumbs", self.toggleVideoThumbs)
+        self.updateAutoScanText()
+        autoScanButton = QToolButton()
+        autoScanButton.setObjectName("Pill")
+        autoScanButton.setDefaultAction(self.autoScanAction)
+        filters.addWidget(autoScanButton)
+        self.videoThumbsAction = QAction("Pause Video Thumbs", self)
         self.videoThumbsAction.setCheckable(True)
         self.videoThumbsAction.setToolTip("Stop / resume extracting video poster frames (photos are unaffected)")
-        bar.addSeparator()
+        self.videoThumbsAction.triggered.connect(self.toggleVideoThumbs)
+        videoButton = QToolButton()
+        videoButton.setObjectName("Pill")
+        videoButton.setDefaultAction(self.videoThumbsAction)
+        filters.addWidget(videoButton)
+        outer.addLayout(filters)
+        return header
 
-        self.kindCombo = QComboBox()
-        self.kindCombo.addItem("Photos + Videos", "media")
-        self.kindCombo.addItem("Photos", "photo")
-        self.kindCombo.addItem("Videos", "video")
-        self.kindCombo.currentIndexChanged.connect(self.onKindChanged)
-        bar.addWidget(self.kindCombo)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        bar.addWidget(spacer)
-        self.searchEdit = QLineEdit()
-        self.searchEdit.setPlaceholderText("Filter by name…  (Ctrl+F)")
-        self.searchEdit.setClearButtonEnabled(True)
-        self.searchEdit.setFixedWidth(260)
-        self.searchEdit.textChanged.connect(lambda _t: self.searchTimer.start())
-        bar.addWidget(self.searchEdit)
+    def buildOverflowMenu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.addAction("Find duplicates (size → partial → SHA-256)", self.startDuplicateScan)
+        menu.addAction("Queue duplicate extras for delete (keep one per group)", self.queueDuplicateExtras)
+        menu.addSeparator()
+        self.reconcileAction = menu.addAction("Reconcile counters", self.startReconcile)
+        self.reconcileAction.setToolTip("Prune vanished files and rebuild counters from the database")
+        self.cancelAction = menu.addAction("Cancel running task", self.cancelTasks)
+        self.cancelAction.setEnabled(False)
+        menu.addAction("Rescan all folders", lambda: self.startScan(self.db.watchedFolders()))
+        menu.addSeparator()
+        showMenu = menu.addMenu("Show")
+        self.kindGroup = QActionGroup(self)
+        self.kindGroup.setExclusive(True)
+        for kind, label in (("media", "Photos + Videos"), ("photo", "Photos only"), ("video", "Videos only")):
+            action = showMenu.addAction(label, lambda k=kind: self.setKindFilter(k))
+            action.setCheckable(True)
+            action.setChecked(kind == self.kindFilter)
+            self.kindGroup.addAction(action)
+        self.listViewAction = menu.addAction("List view (names only)", lambda: self.setViewMode("list"))
+        self.listViewAction.setCheckable(True)
+        self.histogramAction = menu.addAction("Histogram on select")
+        self.histogramAction.setCheckable(True)
+        self.histogramAction.setChecked(str(self.settings.value("histogram", "true")).lower() == "true")
+        self.histogramAction.toggled.connect(self.onHistogramToggled)
+        menu.addSeparator()
+        menu.addAction("File types…", self.showBreakdown)
+        menu.addAction("Add target bucket…", lambda: self.sidebar.addBucket())
+        return menu
 
     def buildCentral(self) -> None:
         self.sidebar = SidebarTree(self.db)
@@ -232,54 +402,13 @@ class MainWindow(QMainWindow):
         self.sidebar.rescanRequested.connect(
             lambda fid: self.startScan(self.db.watchedFolders() if fid is None else
                                        [f for f in self.db.watchedFolders() if f.id == fid]))
+        self.sidebar.filesDroppedOnBucket.connect(self.onFilesDroppedOnBucket)
 
         center = QWidget()
         center.setObjectName("Central")
         centerLayout = QVBoxLayout(center)
         centerLayout.setContentsMargins(0, 0, 0, 0)
         centerLayout.setSpacing(0)
-        crumbRow = QHBoxLayout()
-        crumbRow.setContentsMargins(10, 6, 10, 0)
-        self.crumbBox = QHBoxLayout()
-        self.crumbBox.setSpacing(0)
-        crumbRow.addLayout(self.crumbBox)
-        crumbRow.addStretch(1)
-        self.scopeCountsLabel = QLabel("")
-        self.scopeCountsLabel.setObjectName("Metric")
-        self.scopeCountsLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        crumbRow.addWidget(self.scopeCountsLabel)
-        centerLayout.addLayout(crumbRow)
-
-        breakdownRow = QHBoxLayout()
-        breakdownRow.setContentsMargins(14, 0, 10, 0)
-        self.breakdownLabel = QLabel("")
-        self.breakdownLabel.setObjectName("Muted")
-        self.breakdownLabel.setTextFormat(Qt.RichText)
-        breakdownRow.addWidget(self.breakdownLabel, 1)
-        breakdownButton = QToolButton()
-        breakdownButton.setObjectName("Crumb")
-        breakdownButton.setText("File types ▸")
-        breakdownButton.setToolTip("Every file type in this folder with counts and exact sizes")
-        breakdownButton.clicked.connect(self.showBreakdown)
-        breakdownRow.addWidget(breakdownButton)
-        centerLayout.addLayout(breakdownRow)
-
-        tabRow = QHBoxLayout()
-        tabRow.setContentsMargins(6, 2, 10, 0)
-        self.tabBar = QTabBar()
-        self.tabBar.setDrawBase(False)
-        self.tabBar.setExpanding(False)
-        for _, label in TABS:
-            self.tabBar.addTab(label)
-        self.tabBar.currentChanged.connect(self.onTabChanged)
-        tabRow.addWidget(self.tabBar)
-        tabRow.addStretch(1)
-        self.otherHint = QLabel("Non-media files: Open in Explorer (E) or Move (M). Never triaged or purged.")
-        self.otherHint.setObjectName("Muted")
-        self.otherHint.setVisible(False)
-        tabRow.addWidget(self.otherHint)
-        centerLayout.addLayout(tabRow)
-
         self.stack = QStackedWidget()
         self.details = DetailsView(self.model)
         self.listView = ListModeView(self.model)
@@ -299,9 +428,14 @@ class MainWindow(QMainWindow):
         self.selection.currentChanged.connect(lambda *_: self.updateInspector())
         self.selection.currentChanged.connect(lambda *_: self.syncViewer())
         centerLayout.addWidget(self.stack, 1)
+        self.filmstrip = TimelineStrip(self.model, self.broker)
+        self.filmstrip.rowPicked.connect(self.setCurrentRow)
+        self.selection.currentChanged.connect(lambda current, _p: self.filmstrip.setCurrentRow(current.row()))
+        centerLayout.addWidget(self.filmstrip)
 
         self.inspector = Inspector(self.broker)
         self.inspector.actionRequested.connect(self.runAction)
+        self.inspector.setHistogramEnabled(self.histogramAction.isChecked())
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(self.sidebar)
@@ -310,25 +444,32 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([280, 1000, 340])
+        splitter.setSizes([260, 1000, 340])
         splitter.setChildrenCollapsible(False)
         self.splitter = splitter
-        state = self.settings.value("splitter")
+        state = self.settings.value("splitterV2")
         if state is not None:
             splitter.restoreState(state)
-        self.setCentralWidget(splitter)
+        root = QWidget()
+        rootLayout = QVBoxLayout(root)
+        rootLayout.setContentsMargins(0, 0, 0, 0)
+        rootLayout.setSpacing(0)
+        rootLayout.addWidget(self.header)
+        rootLayout.addWidget(splitter, 1)
+        self.setCentralWidget(root)
         self.rebuildBreadcrumb()
 
     def buildStatusBar(self) -> None:
         status = self.statusBar()
+        status.setSizeGripEnabled(False)
+        self.memoryLabel = QLabel("")
+        status.addWidget(self.memoryLabel)
         self.messageLabel = QLabel("Ready")
         status.addWidget(self.messageLabel, 1)
         self.progress = QProgressBar()
         self.progress.setFixedWidth(220)
         self.progress.setVisible(False)
         status.addPermanentWidget(self.progress)
-        self.memoryLabel = QLabel("")
-        status.addPermanentWidget(self.memoryLabel)
 
     def buildShortcuts(self) -> None:
         bindings = {"K": "keep", "X": "delete", "Delete": "delete", "S": "star", "M": "move", "U": "reset",
@@ -352,8 +493,50 @@ class MainWindow(QMainWindow):
     def autoScanEnabled(self) -> bool:
         return self.autoScanAction.isChecked()
 
+    def updateAutoScanText(self) -> None:
+        self.autoScanAction.setText("⚡ Auto-Scan · Active" if self.autoScanAction.isChecked() else "⚡ Auto-Scan · Off")
+
+    def setTheme(self, name: str) -> None:
+        """Swap the whole app between Light and Dark; custom-painted widgets just repaint with the new palette."""
+        self.themeName = Theme.applyTheme(QApplication.instance(), name)
+        self.settings.setValue("theme", self.themeName)
+        checkSegment(self.themeFrame, self.themeButtons, self.themeName)
+        self.refreshStatusDot()
+        for widget in (*self.views.values(), self.sidebar.tree, self.sidebar.bucketTree):
+            widget.viewport().update()
+        self.filmstrip.update()
+        self.inspector.update()
+        self.refreshCounts()
+
+    def onHistogramToggled(self, enabled: bool) -> None:
+        self.settings.setValue("histogram", enabled)
+        self.inspector.setHistogramEnabled(enabled)
+        self.updateInspector()
+
+    def setKindFilter(self, kind: str) -> None:
+        self.kindFilter = kind
+        self.refreshList()
+
+    def onFilesDroppedOnBucket(self, path: str, ids: list[int]) -> None:
+        """Tiles dragged from the grid / lists onto a Segregate bucket: move them there."""
+        if ids:
+            self.startMove(ids, path)
+
+    def refreshStatusDot(self) -> None:
+        if self.scanningIds and (self.scopeFolderId is None or self.scopeFolderId in self.scanningIds):
+            token, tip = "warn", "Scanning…"
+        elif self.scopeFolderId is None:
+            token, tip = "accent", "All watched folders"
+        else:
+            folder = self.db.watchedFolder(self.scopeFolderId)
+            online = folder is not None and Scanner.isOnline(folder.path)
+            token, tip = ("good", "Drive online") if online else ("danger", "Drive offline")
+        self.statusDot.setStyleSheet(f"color: {Theme.color(token).name()};")
+        self.statusDot.setToolTip(tip)
+
     def onAutoScanToggled(self, enabled: bool) -> None:
         self.settings.setValue("autoScanOnSelect", enabled)
+        self.updateAutoScanText()
         self.refreshCounts()
         if enabled:
             self.maybeAutoScan()
@@ -407,10 +590,13 @@ class MainWindow(QMainWindow):
         while self.crumbBox.count():
             item = self.crumbBox.takeAt(0)
             if item.widget():
+                item.widget().hide()  # deleteLater alone leaves the old crumb painted until the next event turn
                 item.widget().deleteLater()
-        crumbs: list[tuple[str, int | None, str | None]] = [("All folders", None, None)]
+        crumbs: list[tuple[str, int | None, str | None]] = []
         folder = self.db.watchedFolder(self.scopeFolderId) if self.scopeFolderId is not None else None
-        if folder is not None:
+        if folder is None:
+            crumbs.append(("All watched folders", None, None))
+        else:
             crumbs.append((folder.displayName, folder.id, folder.path))
             if self.scopeDir:
                 rel = os.path.relpath(self.scopeDir, folder.path)
@@ -422,7 +608,7 @@ class MainWindow(QMainWindow):
         for index, (label, folderId, path) in enumerate(crumbs):
             if index:
                 sep = QLabel("›")
-                sep.setObjectName("Muted")
+                sep.setObjectName("CrumbSep")
                 self.crumbBox.addWidget(sep)
             button = QToolButton()
             button.setObjectName("Crumb")
@@ -430,16 +616,13 @@ class MainWindow(QMainWindow):
             button.setToolTip(path or "All watched folders")
             button.clicked.connect(lambda _=False, f=folderId, p=path: self.sidebar.selectScope(f, p))
             self.crumbBox.addWidget(button)
+        self.refreshStatusDot()
 
     # ================================================================= list
     def onTabChanged(self, index: int) -> None:
         self.tab = TABS[index][0]
-        self.kindCombo.setEnabled(self.tab != "other")
+        self.kindGroup.setEnabled(self.tab != "other")
         self.otherHint.setVisible(self.tab == "other")
-        self.refreshList()
-
-    def onKindChanged(self, _index: int) -> None:
-        self.kindFilter = self.kindCombo.currentData()
         self.refreshList()
 
     def onSortRequested(self, key: str, descending: bool) -> None:
@@ -462,27 +645,35 @@ class MainWindow(QMainWindow):
         counts: ScopeCounts = self.db.scopeCounts(self.scopeFolderId, self.scopeDir)
         fmt = Actions.formatBytes
         status = self.scopeScanStatus(counts.totalCount)
-        self.tabBar.setTabText(3, f"Delete ({counts.queuedDelete:,})")
-        self.purgeAction.setEnabled(counts.queuedDelete > 0 and not self.busy)
-        self.purgeAction.setText(f"Purge {counts.queuedDelete:,}…" if counts.queuedDelete else "Purge…")
+        self.refreshStatusDot()
+        self.purgeButton.setEnabled(counts.queuedDelete > 0 and not self.busy)
+        self.purgeButton.setText(f"⟲  Purge Queue ({counts.queuedDelete:,})" if counts.queuedDelete else "⟲  Purge Queue")
         if not status.hasCounts:
             self.showUnscannedHeader(status)
             return
+        chips = self.db.tabCounts(self.scopeFolderId, self.scopeDir)
+        chipCounts = {"all": counts.mediaCount - counts.queuedDelete,
+                      STATUS_UNREVIEWED: max(0, counts.mediaCount - counts.queuedDelete - chips["keep"]),
+                      STATUS_KEEP: chips["keep"], STATUS_DELETE: counts.queuedDelete, "dupes": chips["dupes"],
+                      "starred": chips["starred"], "other": counts.otherCount}
+        for index, (key, label) in enumerate(TABS):
+            self.tabBar.setTabText(index, f"{label} ({chipCounts[key]:,})")
+        self.tabBar.setChipVisible(TAB_DUPES, chips["dupes"] > 0)
         self.scopeCountsLabel.setText(
-            f"Media {counts.mediaCount:,} · {fmt(counts.mediaBytes)}    "
-            f"Other {counts.otherCount:,} · {fmt(counts.otherBytes)}    "
-            f"Total {counts.totalCount:,} · {fmt(counts.totalBytes)}")
+            f"{counts.mediaCount:,} Media · {fmt(counts.mediaBytes)}  ·  "
+            f"{counts.otherCount:,} Other · {fmt(counts.otherBytes)}  ·  "
+            f"{counts.totalCount:,} Total · {fmt(counts.totalBytes)}")
         self.scopeCountsLabel.setToolTip(
             f"Media bytes: {counts.mediaBytes:,}\nOther bytes: {counts.otherBytes:,}\n"
             f"Total bytes: {counts.totalBytes:,}\nQueued delete bytes: {counts.queuedDeleteBytes:,}")
         self.breakdown = self.db.extensionBreakdown(self.scopeFolderId, self.scopeDir)
-        parts = [f"<b style='color:#ffffff'>Files {sum(r[2] for r in self.breakdown):,}</b>"]
-        parts += [f"{name} <b style='color:#d7dce4'>{count:,}</b>"
+        strong, warn = Theme.color("textStrong").name(), Theme.color("warn").name()
+        parts = [f"<b style='color:{strong}'>Files {sum(r[2] for r in self.breakdown):,}</b>"]
+        parts += [f"{name} <b style='color:{strong}'>{count:,}</b>"
                   for name, count, _ in Scanner.summarizeCategories(self.breakdown)]
         if status.label:  # "All folders" with some folders still unindexed: counts are real but incomplete
-            parts.append(f"<b style='color:#f2c94c'>{status.label}</b>")
+            parts.append(f"<b style='color:{warn}'>{status.label}</b>")
         self.breakdownLabel.setText("&nbsp;&nbsp;·&nbsp;&nbsp;".join(parts))
-        self.tabBar.setTabText(6, f"Other ({counts.otherCount:,})")
         if not self.busy:
             self.messageLabel.setText(f"{self.model.rowCount():,} items in view · queued for delete "
                                       f"{counts.queuedDelete:,} ({fmt(counts.queuedDeleteBytes)})")
@@ -497,10 +688,13 @@ class MainWindow(QMainWindow):
             hint = "will start when the current task finishes"
         else:
             hint = "press Scan, or turn on Auto-scan on select"
-        self.scopeCountsLabel.setText("Media —    Other —    Total —")
+        self.scopeCountsLabel.setText("— Media  ·  — Other  ·  — Total")
         self.scopeCountsLabel.setToolTip(status.label)
-        self.breakdownLabel.setText(f"<b style='color:#f2c94c'>{status.label}</b>&nbsp;&nbsp;·&nbsp;&nbsp;{hint}")
-        self.tabBar.setTabText(6, "Other (—)")
+        self.breakdownLabel.setText(f"<b style='color:{Theme.color('warn').name()}'>{status.label}</b>"
+                                    f"&nbsp;&nbsp;·&nbsp;&nbsp;{hint}")
+        for index, (_key, label) in enumerate(TABS):
+            self.tabBar.setTabText(index, f"{label} (—)")
+        self.tabBar.setChipVisible(TAB_DUPES, False)
         if not self.busy:
             self.messageLabel.setText(f"{status.label} · {hint}")
 
@@ -509,10 +703,12 @@ class MainWindow(QMainWindow):
 
     def setViewMode(self, mode: str) -> None:
         if mode not in self.views:
-            mode = "details"
-        self.viewActions[mode].setChecked(True)
+            mode = "grid"
+        checkSegment(self.viewFrame, self.viewButtons, mode if mode in self.viewButtons else None)
+        self.listViewAction.setChecked(mode == "list")
         self.stack.setCurrentWidget(self.views[mode])
         self.sizeSlider.setEnabled(mode == "grid")
+        self.filmstrip.setVisible(mode == "grid")
         index = self.selection.currentIndex()
         if index.isValid():
             self.views[mode].scrollTo(index)
@@ -554,7 +750,7 @@ class MainWindow(QMainWindow):
         fileId = self.currentFileId()
         self.broker.pin(fileId)
         row = self.db.getRow(fileId) if fileId is not None else None
-        self.inspector.showRow(row, len(self.selectedIds()))
+        self.inspector.showRow(row, len(self.selectedIds()), self.broker.durations.get(fileId) if fileId else None)
 
     # ============================================================== actions
     def runAction(self, action: str, advance: bool | None = None) -> None:
@@ -719,8 +915,8 @@ class MainWindow(QMainWindow):
         task = Task(fn, cancelEvent)
         self.tasks.append(task)
         self.cancelAction.setEnabled(True)
-        for action in (self.scanAction, self.reconcileAction, self.purgeAction):
-            action.setEnabled(False)
+        for control in (self.scanButton, self.reconcileAction, self.purgeButton):
+            control.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.messageLabel.setText(label)
@@ -733,7 +929,7 @@ class MainWindow(QMainWindow):
                 self.autoScanPending = False
                 QTimer.singleShot(0, self.maybeAutoScan)
             self.cancelAction.setEnabled(False)
-            self.scanAction.setEnabled(True)
+            self.scanButton.setEnabled(True)
             self.reconcileAction.setEnabled(True)
             self.progress.setVisible(False)
 
@@ -824,7 +1020,7 @@ class MainWindow(QMainWindow):
                 db.close()
 
         def done(report) -> None:
-            self.tabBar.setCurrentIndex(4)
+            self.tabBar.setCurrentIndex(TAB_DUPES)
             self.refreshList()
             self.messageLabel.setText(
                 f"Duplicates: {len(report.groups):,} groups · reclaimable {Actions.formatBytes(report.reclaimableBytes)}"
@@ -925,13 +1121,14 @@ class MainWindow(QMainWindow):
         else:
             videoText = ""
         self.memoryLabel.setText(
-            f"RAM {Actions.formatBytes(rss)} · thumbs {Actions.formatBytes(self.broker.cache.used)}" + videoText
+            f"16 GB RAM optimized · {Actions.formatBytes(rss)} RSS · thumbs {Actions.formatBytes(self.broker.cache.used)}"
+            + videoText
             + ("  · RAM high: prefetch paused, video throttled" if paused else ""))
 
     def closeEvent(self, event) -> None:
         self.cancelTasks()
         self.settings.setValue("geometry", self.saveGeometry())
-        self.settings.setValue("splitter", self.splitter.saveState())
+        self.settings.setValue("splitterV2", self.splitter.saveState())
         self.settings.setValue("viewMode", next(k for k, v in self.views.items() if v is self.currentView()))
         self.settings.setValue("gridSize", self.sizeSlider.value())
         self.broker.shutdown()
