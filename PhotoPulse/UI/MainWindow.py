@@ -142,6 +142,9 @@ class MainWindow(QMainWindow):
         self.searchTimer.setInterval(250)
         self.searchTimer.timeout.connect(self.refreshList)
 
+        videoPaused = str(self.settings.value("videoThumbsPaused", "false")).lower() == "true"
+        self.videoThumbsAction.setChecked(videoPaused)
+        self.applyVideoThumbsPaused(videoPaused)
         geometry = self.settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
@@ -191,6 +194,9 @@ class MainWindow(QMainWindow):
         self.sizeSlider.setToolTip("Thumbnail size")
         self.sizeSlider.valueChanged.connect(lambda v: self.grid.setTileSize(v))
         bar.addWidget(self.sizeSlider)
+        self.videoThumbsAction = bar.addAction("Pause Video Thumbs", self.toggleVideoThumbs)
+        self.videoThumbsAction.setCheckable(True)
+        self.videoThumbsAction.setToolTip("Stop / resume extracting video poster frames (photos are unaffected)")
         bar.addSeparator()
 
         self.kindCombo = QComboBox()
@@ -463,8 +469,20 @@ class MainWindow(QMainWindow):
                                        | self.selection.SelectionFlag.Rows)
         self.currentView().scrollTo(index)
 
+    def toggleVideoThumbs(self) -> None:
+        paused = self.videoThumbsAction.isChecked()
+        self.applyVideoThumbsPaused(paused)
+        self.settings.setValue("videoThumbsPaused", paused)
+
+    def applyVideoThumbsPaused(self, paused: bool) -> None:
+        self.broker.setVideoPaused(paused)
+        self.videoThumbsAction.setText("Resume Video Thumbs" if paused else "Pause Video Thumbs")
+        if hasattr(self, "memoryLabel"):
+            self.checkMemory()
+
     def updateInspector(self) -> None:
         fileId = self.currentFileId()
+        self.broker.pin(fileId)
         row = self.db.getRow(fileId) if fileId is not None else None
         self.inspector.showRow(row, len(self.selectedIds()))
 
@@ -760,9 +778,16 @@ class MainWindow(QMainWindow):
         paused = rss > Thumbnails.PREFETCH_PAUSE_RSS
         if paused != self.broker.prefetchPaused:
             self.broker.setPrefetchPaused(paused)
+        running, queued = self.broker.videoStats()
+        if self.broker.videoPaused:
+            videoText = " · video thumbs paused"
+        elif running or queued:
+            videoText = f" · video thumbs {running} running, {queued} queued"
+        else:
+            videoText = ""
         self.memoryLabel.setText(
-            f"RAM {Actions.formatBytes(rss)} · thumbs {Actions.formatBytes(self.broker.cache.used)}"
-            + ("  · prefetch paused" if paused else ""))
+            f"RAM {Actions.formatBytes(rss)} · thumbs {Actions.formatBytes(self.broker.cache.used)}" + videoText
+            + ("  · RAM high: prefetch paused, video throttled" if paused else ""))
 
     def closeEvent(self, event) -> None:
         self.cancelTasks()

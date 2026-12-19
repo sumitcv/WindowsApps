@@ -203,3 +203,103 @@ def listSubdirs(path: str) -> list[str]:
     except OSError:
         return []
     return sorted(out, key=lambda p: os.path.basename(p).lower())
+
+
+# ------------------------------------------------------------ video metadata
+MP4_FAMILY = frozenset({".mp4", ".m4v", ".mov", ".3gp", ".3g2"})
+MP4_CONTAINER_BOXES = frozenset({b"moov"})
+MAX_BOX_SCAN = 64  # top-level boxes to walk before giving up (moov is usually within the first few)
+
+
+def _readBoxHeader(fh) -> tuple[bytes, int, int] | None:
+    """(type, payloadSize, headerSize) of the ISO-BMFF box at the current offset."""
+    head = fh.read(8)
+    if len(head) < 8:
+        return None
+    size, boxType = int.from_bytes(head[:4], "big"), head[4:8]
+    headerSize = 8
+    if size == 1:
+        large = fh.read(8)
+        if len(large) < 8:
+            return None
+        size, headerSize = int.from_bytes(large, "big"), 16
+    elif size == 0:
+        here = fh.tell()
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell() - here + 8
+        fh.seek(here)
+    if size < headerSize:
+        return None
+    return boxType, size - headerSize, headerSize
+
+
+def mp4Duration(path: str) -> float | None:
+    """Duration from the moov/mvhd box. Reads only box headers plus ~100 bytes, so it is instant even on HDDs."""
+    try:
+        with open(path, "rb") as fh:
+            for _ in range(MAX_BOX_SCAN):
+                header = _readBoxHeader(fh)
+                if header is None:
+                    return None
+                boxType, payload, _ = header
+                if boxType not in MP4_CONTAINER_BOXES:
+                    fh.seek(payload, os.SEEK_CUR)
+                    continue
+                end = fh.tell() + payload
+                while fh.tell() < end:
+                    child = _readBoxHeader(fh)
+                    if child is None:
+                        return None
+                    childType, childPayload, _ = child
+                    if childType != b"mvhd":
+                        fh.seek(childPayload, os.SEEK_CUR)
+                        continue
+                    data = fh.read(min(childPayload, 40))
+                    if data[:1] == b"\x01":
+                        timescale = int.from_bytes(data[20:24], "big")
+                        duration = int.from_bytes(data[24:32], "big")
+                    else:
+                        timescale = int.from_bytes(data[12:16], "big")
+                        duration = int.from_bytes(data[16:20], "big")
+                    return duration / timescale if timescale else None
+                return None
+    except OSError:
+        return None
+    return None
+
+
+def aviDuration(path: str) -> float | None:
+    """Duration from the AVI main header (microseconds per frame x total frames)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(256)
+    except OSError:
+        return None
+    if head[:4] != b"RIFF" or head[8:12] != b"AVI ":
+        return None
+    pos = head.find(b"avih")
+    if pos < 0 or len(head) < pos + 8 + 20:
+        return None
+    data = head[pos + 8:pos + 8 + 20]
+    microSecPerFrame = int.from_bytes(data[0:4], "little")
+    totalFrames = int.from_bytes(data[16:20], "little")
+    return microSecPerFrame * totalFrames / 1_000_000 if microSecPerFrame and totalFrames else None
+
+
+def readVideoDuration(path: str) -> float | None:
+    """Best-effort container-header duration (MP4/MOV/3GP, AVI); None for other or damaged files."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in MP4_FAMILY:
+        return mp4Duration(path)
+    if ext == ".avi":
+        return aviDuration(path)
+    return None
+
+
+def formatDuration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return ""
+    total = int(round(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
