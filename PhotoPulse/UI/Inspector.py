@@ -1,7 +1,7 @@
 """Right-hand inspector: large preview, exact metadata and triage buttons."""
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, Signal
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QFormLayout, QFrame, QGridLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
@@ -61,7 +61,9 @@ class Inspector(QWidget):
         self.preview.setObjectName("Preview")
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumSize(260, 220)
-        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)  # pixmap must not drive panel width
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview.setToolTip("Double-click to open in the viewer")
+        self.preview.installEventFilter(self)  # pixmap must not drive panel width
         layout.addWidget(self.preview, 3)
 
         self.title = QLabel("")
@@ -107,6 +109,12 @@ class Inspector(QWidget):
         layout.addLayout(grid)
         layout.addStretch(1)
         self.showRow(None, 0)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.preview and event.type() == QEvent.MouseButtonDblClick and self.current is not None:
+            self.actionRequested.emit("open")
+            return True
+        return super().eventFilter(watched, event)
 
     def showRow(self, row: FileRow | None, selectedCount: int) -> None:
         self.current = row

@@ -82,6 +82,28 @@ class FileTableModel(QAbstractTableModel):
     def rowForId(self, fileId: int) -> int | None:
         return self.idToRow.get(fileId)
 
+    # ------------------------------------------------ viewer navigation model
+    def neighborIds(self, fileId: int) -> tuple[int | None, int | None]:
+        """(previous id, next id) around *fileId* in the active filter/sort/scope order; O(1)."""
+        row = self.idToRow.get(fileId)
+        if row is None:
+            return None, None
+        prevId = self.ids[row - 1] if row > 0 else None
+        nextId = self.ids[row + 1] if row + 1 < len(self.ids) else None
+        return prevId, nextId
+
+    def stepFrom(self, fileId: int | None, delta: int, fallbackRow: int = 0) -> int | None:
+        """Id *delta* steps from *fileId*. If that file just left the list (e.g. X in All), start from the
+        row it used to occupy, so navigation continues seamlessly from where the user was."""
+        if not self.ids:
+            return None
+        row = self.idToRow.get(fileId) if fileId is not None else None
+        if row is None:
+            row = min(max(fallbackRow, 0), len(self.ids) - 1)
+            delta = min(delta, 0) if delta < 0 else max(delta - 1, 0)
+        target = min(max(row + delta, 0), len(self.ids) - 1)
+        return self.ids[target]
+
     def refreshIds(self, ids) -> None:
         """Re-read rows for ids after a status/star change and repaint them."""
         rows = sorted(r for r in (self.idToRow.get(i) for i in ids) if r is not None)

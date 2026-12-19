@@ -339,6 +339,12 @@ def generateThumb(path: str, kind: str, size: int, mtime: float, root: str | Non
         return result.thumbPath, 0, 0
     from PIL import Image, ImageOps
 
+    if os.path.splitext(path)[1].lower() in (".heic", ".heif", ".avif"):
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            return None, 0, 0
     try:
         with Image.open(path) as img:
             srcW, srcH = img.size

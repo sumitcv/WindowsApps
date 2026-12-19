@@ -55,6 +55,11 @@ Data lives in `%APPDATA%\PhotoPulse\`:
 
   After K or X, the selection moves to the next item. Pressing X hides the photo from **All** straight away; it stays in the **Delete** tab until you Purge it, or press U there to bring it back.
 * **Drag and drop**: drag photos from any view into Explorer, a chat app, an editor or a browser upload box. Files are always copied, never moved.
+* **Viewer**: double-click (or Enter) opens photos and videos inside PhotoPulse, following the current folder, tab, filter and sort.
+  * Left/Right (Home/End) to move; K / X / S / M / U triage with a live status badge; *Auto-advance* checkbox.
+  * Photos show the cached thumbnail at once, then full resolution. Only the previous, current and next images are kept in memory. Z or double-click toggles 100 %, the wheel zooms, drag pans.
+  * Videos play inside the viewer: Space play/pause, seek bar, Shift+Left/Right jumps 5 s, Mute.
+  * HEIC/HEIF/AVIF need `pillow-heif` (in requirements.txt). F / F11 full screen, Esc leaves it. *Open in External App* (Ctrl+Enter) is still there.
 * **Tabs**: All / Unreviewed / Keep / Delete / Dupes / Starred / Other.
 * **Duplicates** compares files by size, then a partial hash (first and last 64 KB), then a full streamed SHA-256.
   * It is aware of hard links: links to the same file are collapsed and never reported as duplicates.

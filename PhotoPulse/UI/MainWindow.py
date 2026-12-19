@@ -24,6 +24,7 @@ from UI.Inspector import Inspector
 from UI.PurgeDialog import PurgeDialog
 from UI.ReviewTable import CompactView, DetailsView, FileTableModel, ListModeView
 from UI.SidebarTree import SidebarTree
+from UI.ViewerDialog import ViewerDialog
 
 TABS = [("all", "All"), (STATUS_UNREVIEWED, "Unreviewed"), (STATUS_KEEP, "Keep"), (STATUS_DELETE, "Delete"),
         ("dupes", "Dupes"), ("starred", "Starred"), ("other", "Other")]
@@ -118,6 +119,7 @@ class MainWindow(QMainWindow):
         self.pool.setMaxThreadCount(max(4, os.cpu_count() or 4))
         self.tasks: list[Task] = []
         self.busy = False
+        self.viewer: ViewerDialog | None = None
         self.setWindowTitle("PhotoPulse")
         self.resize(1600, 960)
 
@@ -287,6 +289,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(view)
         self.selection.selectionChanged.connect(lambda *_: self.updateInspector())
         self.selection.currentChanged.connect(lambda *_: self.updateInspector())
+        self.selection.currentChanged.connect(lambda *_: self.syncViewer())
         centerLayout.addWidget(self.stack, 1)
 
         self.inspector = Inspector(self.broker)
@@ -411,6 +414,7 @@ class MainWindow(QMainWindow):
             self.setCurrentRow(row if row is not None else 0)
         self.updateInspector()
         self.refreshCounts()
+        self.syncViewer()
 
     def refreshCounts(self) -> None:
         counts: ScopeCounts = self.db.scopeCounts(self.scopeFolderId, self.scopeDir)
@@ -487,14 +491,14 @@ class MainWindow(QMainWindow):
         self.inspector.showRow(row, len(self.selectedIds()))
 
     # ============================================================== actions
-    def runAction(self, action: str) -> None:
+    def runAction(self, action: str, advance: bool | None = None) -> None:
         ids = self.selectedIds()
         if not ids:
             return
         if action in ("keep", "delete", "reset"):
             status = {"keep": STATUS_KEEP, "delete": STATUS_DELETE, "reset": STATUS_UNREVIEWED}[action]
             Actions.setStatus(self.db, ids, status)
-            self.afterTriage(ids, advance=len(ids) == 1)
+            self.afterTriage(ids, advance=len(ids) == 1 if advance is None else advance)
         elif action == "star":
             Actions.toggleStar(self.db, ids)
             self.afterTriage(ids, advance=False)
@@ -506,8 +510,60 @@ class MainWindow(QMainWindow):
                 Actions.openInExplorer(row.path)
         elif action == "open":
             row = self.db.getRow(ids[0])
-            if row and os.path.exists(row.path):
+            if row is not None and row.isMedia:
+                self.openViewer()
+            elif row is not None and os.path.exists(row.path):
                 Actions.openWithDefaultApp(row.path)
+        elif action == "external":
+            row = self.db.getRow(ids[0])
+            if row is not None and os.path.exists(row.path):
+                Actions.openWithDefaultApp(row.path)
+
+    # ================================================================ viewer
+    def openViewer(self) -> None:
+        if self.viewer is None:
+            self.viewer = ViewerDialog(self.broker, self)
+            self.viewer.stepRequested.connect(self.stepViewer)
+            self.viewer.actionRequested.connect(self.runViewerAction)
+        self.viewer.show()
+        self.viewer.raise_()
+        self.viewer.activateWindow()
+        self.syncViewer(force=True)
+
+    def viewerOpen(self) -> bool:
+        return self.viewer is not None and self.viewer.isVisible()
+
+    def syncViewer(self, force: bool = False) -> None:
+        """Mirror the main window's current file (and its neighbours for prefetch) into the viewer."""
+        if not (force or self.viewerOpen()):
+            return
+        fileId = self.currentFileId()
+        row = self.db.getRow(fileId) if fileId is not None else None
+        if row is None:
+            self.viewer.showRow(None, 0, self.model.rowCount())
+            return
+        position = self.model.rowForId(fileId)
+        prevId, nextId = self.model.neighborIds(fileId)
+        neighbors = self.db.getRows([i for i in (prevId, nextId) if i is not None])
+        self.viewer.showRow(row, position + 1, self.model.rowCount(), neighbors.get(prevId), neighbors.get(nextId))
+
+    def stepViewer(self, delta: int) -> None:
+        index = self.selection.currentIndex()
+        target = self.model.stepFrom(self.currentFileId(), delta, index.row() if index.isValid() else 0)
+        if target is not None:
+            self.setCurrentRow(self.model.rowForId(target))
+
+    def runViewerAction(self, action: str) -> None:
+        """Triage from the viewer always targets the single file on screen, never a stale multi-selection."""
+        index = self.selection.currentIndex()
+        if not index.isValid():
+            return
+        self.setCurrentRow(index.row())
+        if action in ("keep", "delete", "reset"):
+            self.runAction(action, advance=self.viewer.autoAdvance.isChecked())
+        else:
+            self.runAction(action)
+        self.syncViewer()
 
     def afterTriage(self, ids: list[int], advance: bool) -> None:
         """Repaint changed rows; rows that left the current tab (e.g. X in All) disappear immediately."""
@@ -527,6 +583,7 @@ class MainWindow(QMainWindow):
                 self.setCurrentRow(position + 1)
         self.updateInspector()
         self.refreshCounts()
+        self.syncViewer()
 
     def showMoveMenu(self, ids: list[int]) -> None:
         menu = QMenu(self)
@@ -559,7 +616,9 @@ class MainWindow(QMainWindow):
         for label, action, needsMedia in (("Keep\tK", "keep", True), ("Queue delete\tX", "delete", True),
                                           ("Star\tS", "star", True), ("Reset\tU", "reset", True),
                                           (None, None, False), ("Move…\tM", "move", False),
-                                          ("Show in Explorer\tE", "explorer", False), ("Open\tEnter", "open", False)):
+                                          ("Show in Explorer\tE", "explorer", False),
+                                          ("Open in viewer\tEnter", "open", False),
+                                          ("Open in external app", "external", False)):
             if label is None:
                 menu.addSeparator()
                 continue
