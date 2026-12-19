@@ -6,9 +6,10 @@ LRU, so scrolling a million-file library stays smooth and memory-flat.
 """
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, QRect, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QListView, QStyle, QStyledItemDelegate, QTableView,
@@ -90,10 +91,40 @@ class FileTableModel(QAbstractTableModel):
             self.dataChanged.emit(self.index(rows[0], 0), self.index(rows[-1], len(COLUMNS) - 1))
 
     def removeIds(self, ids) -> None:
-        drop = set(ids)
-        if not drop:
+        """Remove rows in place (contiguous blocks, bottom-up) so scroll position and selection survive."""
+        rows = sorted((r for r in (self.idToRow.get(i) for i in set(ids)) if r is not None), reverse=True)
+        if not rows:
             return
-        self.setIds([i for i in self.ids if i not in drop])
+        blocks: list[list[int]] = []
+        for row in rows:
+            if blocks and blocks[-1][0] == row + 1:
+                blocks[-1][0] = row
+            else:
+                blocks.append([row, row])
+        for start, end in blocks:
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self.ids[start:end + 1]
+            self.endRemoveRows()
+        self.idToRow = {fileId: row for row, fileId in enumerate(self.ids)}
+        self.pages.clear()
+
+    # ------------------------------------------------------- drag to other apps
+    def mimeTypes(self) -> list[str]:
+        return ["text/uri-list"]
+
+    def mimeData(self, indexes) -> QMimeData:
+        """File URLs for the dragged rows, so Explorer / chat apps / editors receive real files (copy)."""
+        mime = QMimeData()
+        urls = []
+        for row in sorted({i.row() for i in indexes}):
+            fileRow = self.rowAt(row)
+            if fileRow is not None and os.path.exists(fileRow.path):
+                urls.append(QUrl.fromLocalFile(fileRow.path))
+        mime.setUrls(urls)
+        return mime
+
+    def supportedDragActions(self):
+        return Qt.CopyAction  # never let a drop target move files out from under the library
 
     def data(self, index: QModelIndex, role=Qt.DisplayRole):
         if not index.isValid():
@@ -163,10 +194,17 @@ class FileTableModel(QAbstractTableModel):
         self.sortRequested.emit(SORT_KEY_FOR_COLUMN.get(key, key), order == Qt.DescendingOrder)
 
     def flags(self, index: QModelIndex):
-        return Qt.ItemIsEnabled | Qt.ItemIsSelectable if index.isValid() else Qt.NoItemFlags
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled if index.isValid() else Qt.NoItemFlags
+
+
+def enableDragOut(view: QAbstractItemView) -> None:
+    view.setDragEnabled(True)
+    view.setDragDropMode(QAbstractItemView.DragOnly)
+    view.setDefaultDropAction(Qt.CopyAction)
 
 
 def configureTable(view: QTableView, rowHeight: int) -> None:
+    enableDragOut(view)
     view.setSelectionBehavior(QAbstractItemView.SelectRows)
     view.setSelectionMode(QAbstractItemView.ExtendedSelection)
     view.setAlternatingRowColors(True)
@@ -263,6 +301,7 @@ class ListModeView(QListView):
         self.setBatchSize(2000)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setItemDelegate(ListItemDelegate(self))
+        enableDragOut(self)
         self.setMouseTracking(True)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setSpacing(1)

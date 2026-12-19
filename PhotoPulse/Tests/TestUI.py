@@ -120,3 +120,51 @@ def testPurgeDialogTwoSteps(app, tmp_path):
     dialog.countEdit.setText("3")
     assert dialog.purgeButton.isEnabled()
     dialog.deleteLater()
+
+
+def testDeleteKeyHidesFromAllTab(window, app):
+    win, db, folderId, root = window
+    win.setCurrentRow(2)
+    third, fourth = win.model.fileId(2), win.model.fileId(3)
+    win.runAction("delete")
+    assert win.model.rowCount() == 11
+    assert win.model.rowForId(third) is None
+    assert win.currentFileId() == fourth  # next photo slides into place
+    win.tabBar.setCurrentIndex(3)
+    win.runAction("reset")  # U in the Delete tab brings it back
+    assert win.model.rowCount() == 0
+    win.tabBar.setCurrentIndex(0)
+    assert win.model.rowCount() == 12
+
+
+def testDragOutCarriesFileUrls(window):
+    win, db, folderId, root = window
+    indexes = [win.model.index(0, 0), win.model.index(1, 0), win.model.index(1, 3)]
+    mime = win.model.mimeData(indexes)
+    paths = [u.toLocalFile() for u in mime.urls()]
+    assert len(paths) == 2 and all(os.path.isfile(p) for p in paths)
+    assert win.details.dragEnabled() and win.grid.dragEnabled()
+
+
+def testAddAndRemoveSeveralFolders(window, app, tmp_path):
+    win, db, folderId, root = window
+    extra = [tmp_path / "DriveE", tmp_path / "DriveF"]
+    for folder in extra:
+        folder.mkdir()
+    assert win.sidebar.addFolders([str(p) for p in extra] + [str(root)]) == 2  # duplicate skipped
+    app.processEvents()
+    win.pool.waitForDone(5000)
+    app.processEvents()
+    ids = [f.id for f in db.watchedFolders() if f.path != str(root)]
+    assert len(ids) == 2
+    win.sidebar.removeFolders(ids)
+    assert [f.path for f in db.watchedFolders()] == [str(root)]
+
+
+def testBreakdownStrip(window):
+    win, db, folderId, root = window
+    text = win.breakdownLabel.text()
+    assert "Files 13" in text and "Images" in text and "PDF" in text
+    from UI.MainWindow import BreakdownDialog
+    dialog = BreakdownDialog("scope", db.extensionBreakdown(None, None))
+    dialog.deleteLater()

@@ -28,6 +28,17 @@ VIDEO_EXTS = frozenset({
 })
 SKIP_DIR_NAMES = frozenset({"$recycle.bin", "system volume information", "$windows.~bt", "$windows.~ws"})
 
+CATEGORY_IMAGES, CATEGORY_VIDEOS, CATEGORY_PDF = "Images", "Videos", "PDF"
+CATEGORY_EXTS = {
+    "Documents": frozenset({".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".xls", ".xlsx", ".ods", ".csv",
+                            ".ppt", ".pptx", ".odp", ".epub"}),
+    "Archives": frozenset({".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".cab"}),
+    "Programs": frozenset({".exe", ".msi", ".bat", ".cmd", ".ps1", ".dll", ".apk", ".jar"}),
+    "Audio": frozenset({".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".wma", ".opus"}),
+}
+CATEGORY_ORDER = (CATEGORY_IMAGES, CATEGORY_VIDEOS, CATEGORY_PDF, "Documents", "Archives", "Programs", "Audio",
+                  "Other")
+
 ProgressFn = Callable[[int, int, str], None]  # (folderId, filesSeen, currentDir)
 
 
@@ -39,6 +50,30 @@ def classify(name: str) -> tuple[str, str]:
     if ext in VIDEO_EXTS:
         return ext, KIND_VIDEO
     return ext, KIND_OTHER
+
+
+def categoryFor(kind: str, ext: str) -> str:
+    """Human file category used by the folder breakdown."""
+    if kind == KIND_PHOTO:
+        return CATEGORY_IMAGES
+    if kind == KIND_VIDEO:
+        return CATEGORY_VIDEOS
+    if ext == ".pdf":
+        return CATEGORY_PDF
+    for category, exts in CATEGORY_EXTS.items():
+        if ext in exts:
+            return category
+    return "Other"
+
+
+def summarizeCategories(breakdown: list[tuple[str, str, int, int]]) -> list[tuple[str, int, int]]:
+    """Collapse (kind, ext, count, bytes) rows into (category, count, bytes) in CATEGORY_ORDER, skipping empties."""
+    totals = {c: [0, 0] for c in CATEGORY_ORDER}
+    for kind, ext, count, size in breakdown:
+        bucket = totals[categoryFor(kind, ext)]
+        bucket[0] += count
+        bucket[1] += size
+    return [(c, n, b) for c, (n, b) in totals.items() if n]
 
 
 def isExcluded(path: str, name: str, patterns: list[str]) -> bool:

@@ -7,7 +7,7 @@ import os
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMenu,
+    QAbstractItemView, QListView, QTreeView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -62,6 +62,69 @@ class FolderOptionsDialog(QDialog):
         return self.subfolders.isChecked(), lines
 
 
+class FolderTree(QTreeWidget):
+    """Watched-folder tree that also accepts folders dropped from Explorer."""
+
+    foldersDropped = Signal(list)
+    deletePressed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+
+    @staticmethod
+    def droppedFolders(event) -> list[str]:
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return []
+        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and os.path.isdir(u.toLocalFile())]
+
+    def dragEnterEvent(self, event) -> None:
+        if self.droppedFolders(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if self.droppedFolders(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        folders = self.droppedFolders(event)
+        if folders:
+            event.acceptProposedAction()
+            self.foldersDropped.emit(folders)
+        else:
+            event.ignore()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Delete:
+            self.deletePressed.emit()
+            return
+        super().keyPressEvent(event)
+
+
+def pickFolders(parent, title: str) -> list[str]:
+    """Directory picker that allows selecting several folders at once (Ctrl / Shift click)."""
+    dialog = QFileDialog(parent, title)
+    dialog.setFileMode(QFileDialog.Directory)
+    dialog.setOption(QFileDialog.ShowDirsOnly, True)
+    dialog.setOption(QFileDialog.DontUseNativeDialog, True)  # the native Windows picker allows only one folder
+    for view in dialog.findChildren(QListView) + dialog.findChildren(QTreeView):
+        view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+    dialog.setLabelText(QFileDialog.Accept, "Add folders")
+    if dialog.exec() != QDialog.Accepted:
+        return []
+    chosen = [os.path.normpath(p) for p in dialog.selectedFiles() if os.path.isdir(p)]
+    current = os.path.normpath(dialog.directory().absolutePath())
+    if len(chosen) > 1 and current in chosen:
+        chosen.remove(current)  # Qt adds the browsed-into parent when several children are picked
+    return list(dict.fromkeys(chosen))
+
+
 class SidebarTree(QWidget):
     scopeSelected = Signal(object, object)   # folderId | None, dirPath | None
     foldersChanged = Signal()                # add / remove / options -> caller rescans
@@ -91,9 +154,22 @@ class SidebarTree(QWidget):
         addButton.setToolTip("Watch a folder (any drive)")
         addButton.clicked.connect(self.addFolder)
         header.addWidget(addButton)
+        removeButton = QPushButton("− Remove")
+        removeButton.setObjectName("Flat")
+        removeButton.setToolTip("Stop watching the selected folder(s). Files on disk are not touched. (Del)")
+        removeButton.clicked.connect(self.removeSelectedFolders)
+        header.addWidget(removeButton)
         layout.addLayout(header)
+        hint = QLabel("Tip: select several folders with Ctrl, or drag folders here from Explorer")
+        hint.setObjectName("Muted")
+        hint.setWordWrap(True)
+        hint.setContentsMargins(10, 0, 10, 4)
+        layout.addWidget(hint)
 
-        self.tree = QTreeWidget()
+        self.tree = FolderTree()
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.foldersDropped.connect(self.addFolders)
+        self.tree.deletePressed.connect(self.removeSelectedFolders)
         self.tree.setHeaderHidden(True)
         self.tree.setIconSize(QSize(14, 14))
         self.tree.setUniformRowHeights(True)
@@ -254,10 +330,43 @@ class SidebarTree(QWidget):
 
     # --------------------------------------------------------------- folders
     def addFolder(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Watch folder")
-        if not path:
+        self.addFolders(pickFolders(self, "Watch folders — Ctrl/Shift-click to pick several"))
+
+    def addFolders(self, paths: list[str]) -> int:
+        """Watch several folders at once; returns how many were new."""
+        known = {os.path.normcase(f.path) for f in self.db.watchedFolders()}
+        added = 0
+        for path in paths:
+            if os.path.isdir(path) and os.path.normcase(os.path.normpath(path)) not in known:
+                self.db.addWatchedFolder(path)
+                known.add(os.path.normcase(os.path.normpath(path)))
+                added += 1
+        if added:
+            self.reload()
+            self.foldersChanged.emit()
+        return added
+
+    def selectedFolderIds(self) -> list[int]:
+        return [item.data(0, ROLE_FOLDER_ID) for item in self.tree.selectedItems()
+                if item.data(0, ROLE_TYPE) == TYPE_FOLDER]
+
+    def removeSelectedFolders(self) -> None:
+        folderIds = self.selectedFolderIds()
+        if not folderIds:
+            QMessageBox.information(self, "Remove folders",
+                                    "Select one or more watched folders (the top-level entries) first.")
             return
-        self.db.addWatchedFolder(path)
+        names = "\n".join(f.path for f in self.db.watchedFolders() if f.id in folderIds)
+        answer = QMessageBox.question(
+            self, "Remove folders",
+            f"Stop watching {len(folderIds)} folder(s)?\n\n{names}\n\nFiles on disk are NOT touched; only the "
+            "library entries and triage marks for these folders are removed.")
+        if answer == QMessageBox.Yes:
+            self.removeFolders(folderIds)
+
+    def removeFolders(self, folderIds: list[int]) -> None:
+        for folderId in folderIds:
+            self.db.removeWatchedFolder(folderId)
         self.reload()
         self.foldersChanged.emit()
 
@@ -265,7 +374,7 @@ class SidebarTree(QWidget):
         item = self.tree.itemAt(pos)
         menu = QMenu(self)
         if item is None or item.data(0, ROLE_TYPE) == TYPE_ALL:
-            menu.addAction("Add folder…", self.addFolder)
+            menu.addAction("Add folders…", self.addFolder)
             menu.addAction("Rescan all", lambda: self.rescanRequested.emit(None))
             menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
@@ -277,7 +386,10 @@ class SidebarTree(QWidget):
             menu.addAction("Rename label…", lambda: self.renameFolder(folderId))
             menu.addAction("Subfolders && excludes…", lambda: self.editFolderOptions(folderId))
             menu.addSeparator()
-            menu.addAction("Remove from library", lambda: self.removeFolder(folderId))
+            if len(self.selectedFolderIds()) > 1:
+                menu.addAction(f"Remove {len(self.selectedFolderIds())} selected folders", self.removeSelectedFolders)
+            else:
+                menu.addAction("Remove from library", lambda: self.removeFolder(folderId))
         else:
             menu.addAction("Exclude this subfolder", lambda: self.excludePath(folderId, path))
             menu.addAction("Use as target bucket", lambda: self.addBucketPath(path))
@@ -320,9 +432,7 @@ class SidebarTree(QWidget):
             f"Stop watching {folder.path}?\n\nFiles on disk are NOT touched; only the library entries and "
             "triage marks for this folder are removed.")
         if answer == QMessageBox.Yes:
-            self.db.removeWatchedFolder(folderId)
-            self.reload()
-            self.foldersChanged.emit()
+            self.removeFolders([folderId])
 
     # --------------------------------------------------------------- buckets
     def addBucket(self) -> None:

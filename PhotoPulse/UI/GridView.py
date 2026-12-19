@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemD
 import Thumbnails
 from Actions import formatExactBytes
 from DB import KIND_PHOTO, KIND_VIDEO, FileRow, PhotoDB
-from UI.ReviewTable import ROLE_ROW, STATUS_COLORS, FileTableModel
+from UI.ReviewTable import ROLE_ROW, STATUS_COLORS, FileTableModel, enableDragOut
 
 GRID_MIN, GRID_MAX, GRID_DEFAULT = 96, 320, 180
 WANTED_LIMIT = 4000
@@ -239,6 +239,7 @@ class GridView(QListView):
         self.setSpacing(2)
         self.gridDelegate = GridDelegate(broker, self)
         self.setItemDelegate(self.gridDelegate)
+        enableDragOut(self)
         self.setTileSize(GRID_DEFAULT)
         broker.thumbReady.connect(self.onThumbReady)
         self.prefetchTimer = QTimer(self)

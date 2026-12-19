@@ -24,11 +24,13 @@ Data lives in `%APPDATA%\PhotoPulse\`:
 ## Using it
 
 * **Sidebar**
-  * **+ Add** watches a folder on any drive. A green dot means the drive is online; a red dot means it is offline.
+  * **+ Add** watches folders on any drive. Ctrl/Shift-click to add several at once, or drag folders from Explorer onto the sidebar.
+  * **− Remove** (or the Del key) stops watching the selected folders. Ctrl-click to remove several; files on disk are never touched. A green dot means the drive is online; a red dot means it is offline.
   * Expand a folder to browse its subfolders. Right-click a folder to rescan it, rename it, set subfolders and excludes (name globs or absolute paths), or remove it from the library (files on disk are never touched).
   * Clicking a folder makes it the active scope. The breadcrumb above the tabs lets you jump back up.
 * **Target buckets** are Manual Segregation destinations (any drive or folder). **M** opens the bucket menu; **Ctrl+1…9** moves the selection straight to bucket N.
 * **Counts**
+  * Under the breadcrumb a strip shows the folder's file types: total files, Images, Videos, PDF, Documents, Archives, Programs, Audio, Other. **File types ▸** opens every extension with counts and exact sizes.
   * The header shows Media, Other and Total counts plus exact byte totals for the active scope.
   * Non-media files (.exe, .pdf, .zip, documents…) never enter Photos/Videos triage. They appear only under the **Other** tab, where you can Show in Explorer (**E**) or Move (**M**).
 * **Views**
@@ -51,7 +53,8 @@ Data lives in `%APPDATA%\PhotoPulse\`:
   | Ctrl+F | Filter |
   | F5 | Refresh |
 
-  After K or X, the selection moves to the next item.
+  After K or X, the selection moves to the next item. Pressing X hides the photo from **All** straight away; it stays in the **Delete** tab until you Purge it, or press U there to bring it back.
+* **Drag and drop**: drag photos from any view into Explorer, a chat app, an editor or a browser upload box. Files are always copied, never moved.
 * **Tabs**: All / Unreviewed / Keep / Delete / Dupes / Starred / Other.
 * **Duplicates** compares files by size, then a partial hash (first and last 64 KB), then a full streamed SHA-256.
   * It is aware of hard links: links to the same file are collapsed and never reported as duplicates.

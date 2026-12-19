@@ -397,3 +397,29 @@ def testFormatters():
     assert Actions.formatExactBytes(1234567) == "1,234,567 B"
     assert Actions.formatBytes(512) == "512 B"
     assert Actions.formatBytes(1536) == "1.50 KB"
+
+
+# ------------------------------------------------- all-tab hiding / breakdown
+def testAllTabHidesQueuedDelete(library):
+    db, folderId, _, _ = library
+    scan(db, folderId)
+    ids = db.queryFileIds(folderId, None, "all")
+    db.setStatus(ids[:1], STATUS_DELETE)
+    assert ids[0] not in db.queryFileIds(folderId, None, "all")
+    assert db.queryFileIds(folderId, None, STATUS_DELETE) == ids[:1]
+    row = db.getRow(ids[0])
+    assert not PhotoDB.tabMatches(row, "all") and PhotoDB.tabMatches(row, STATUS_DELETE)
+    assert PhotoDB.tabMatches(db.getRow(ids[1]), "all")
+
+
+def testExtensionBreakdownAndCategories(library):
+    db, folderId, root, _ = library
+    scan(db, folderId)
+    breakdown = db.extensionBreakdown(folderId, None)
+    assert sum(r[2] for r in breakdown) == 6
+    summary = {name: (count, size) for name, count, size in Scanner.summarizeCategories(breakdown)}
+    assert summary == {"Images": (3, 6000), "Videos": (1, 4000), "PDF": (1, 700), "Programs": (1, 500)}
+    sub = dict((n, c) for n, c, _ in Scanner.summarizeCategories(db.extensionBreakdown(folderId, str(root / "sub"))))
+    assert sub == {"Images": 1, "Videos": 1, "Programs": 1}
+    assert Scanner.categoryFor("other", ".docx") == "Documents"
+    assert Scanner.categoryFor("other", ".xyz") == "Other"

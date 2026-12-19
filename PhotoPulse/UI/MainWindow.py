@@ -10,7 +10,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar,
+    QDialog, QPushButton, QTreeWidget, QTreeWidgetItem, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar,
     QSizePolicy, QSlider, QSplitter, QStackedWidget, QTabBar, QToolBar, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -55,6 +55,52 @@ class Task(QRunnable):
             self.signals.finished.emit(result)
         except Exception:  # noqa: BLE001 - surface any worker failure in the UI
             self.signals.failed.emit(traceback.format_exc())
+
+
+class BreakdownDialog(QDialog):
+    """Per-category and per-extension file counts with exact sizes for the active scope."""
+
+    def __init__(self, scopeLabel: str, breakdown: list[tuple[str, str, int, int]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("File types")
+        self.resize(640, 560)
+        layout = QVBoxLayout(self)
+        totalCount = sum(r[2] for r in breakdown)
+        totalBytes = sum(r[3] for r in breakdown)
+        headline = QLabel(f"{totalCount:,} files · {Actions.formatBytes(totalBytes)} ({totalBytes:,} B)")
+        headline.setObjectName("Headline")
+        layout.addWidget(headline)
+        scope = QLabel(scopeLabel)
+        scope.setObjectName("Muted")
+        layout.addWidget(scope)
+        tree = QTreeWidget()
+        tree.setHeaderLabels(["Type", "Files", "Size", "Size (bytes)"])
+        tree.setUniformRowHeights(True)
+        tree.setColumnWidth(0, 200)
+        tree.setColumnWidth(1, 90)
+        tree.setColumnWidth(2, 100)
+        byCategory: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for kind, ext, count, size in breakdown:
+            byCategory[Scanner.categoryFor(kind, ext)].append((ext, count, size))
+        for name, count, size in Scanner.summarizeCategories(breakdown):
+            parent = QTreeWidgetItem([name, f"{count:,}", Actions.formatBytes(size), f"{size:,}"])
+            font = parent.font(0)
+            font.setBold(True)
+            for col in range(4):
+                parent.setFont(col, font)
+            for ext, extCount, extSize in byCategory[name]:
+                parent.addChild(QTreeWidgetItem([ext.lstrip(".").upper() or "(no extension)", f"{extCount:,}",
+                                                 Actions.formatBytes(extSize), f"{extSize:,}"]))
+            tree.addTopLevelItem(parent)
+        for item in [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]:
+            for child in [item] + [item.child(c) for c in range(item.childCount())]:
+                for col in (1, 2, 3):
+                    child.setTextAlignment(col, Qt.AlignRight | Qt.AlignVCenter)
+        tree.expandAll()
+        layout.addWidget(tree, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        layout.addWidget(close, 0, Qt.AlignRight)
 
 
 class MainWindow(QMainWindow):
@@ -187,6 +233,20 @@ class MainWindow(QMainWindow):
         self.scopeCountsLabel.setTextInteractionFlags(Qt.TextSelectableByMouse)
         crumbRow.addWidget(self.scopeCountsLabel)
         centerLayout.addLayout(crumbRow)
+
+        breakdownRow = QHBoxLayout()
+        breakdownRow.setContentsMargins(14, 0, 10, 0)
+        self.breakdownLabel = QLabel("")
+        self.breakdownLabel.setObjectName("Muted")
+        self.breakdownLabel.setTextFormat(Qt.RichText)
+        breakdownRow.addWidget(self.breakdownLabel, 1)
+        breakdownButton = QToolButton()
+        breakdownButton.setObjectName("Crumb")
+        breakdownButton.setText("File types ▸")
+        breakdownButton.setToolTip("Every file type in this folder with counts and exact sizes")
+        breakdownButton.clicked.connect(self.showBreakdown)
+        breakdownRow.addWidget(breakdownButton)
+        centerLayout.addLayout(breakdownRow)
 
         tabRow = QHBoxLayout()
         tabRow.setContentsMargins(6, 2, 10, 0)
@@ -356,12 +416,20 @@ class MainWindow(QMainWindow):
         self.scopeCountsLabel.setToolTip(
             f"Media bytes: {counts.mediaBytes:,}\nOther bytes: {counts.otherBytes:,}\n"
             f"Total bytes: {counts.totalBytes:,}\nQueued delete bytes: {counts.queuedDeleteBytes:,}")
+        self.breakdown = self.db.extensionBreakdown(self.scopeFolderId, self.scopeDir)
+        parts = [f"<b style='color:#ffffff'>Files {sum(r[2] for r in self.breakdown):,}</b>"]
+        parts += [f"{name} <b style='color:#d7dce4'>{count:,}</b>"
+                  for name, count, _ in Scanner.summarizeCategories(self.breakdown)]
+        self.breakdownLabel.setText("&nbsp;&nbsp;·&nbsp;&nbsp;".join(parts))
         self.tabBar.setTabText(3, f"Delete ({counts.queuedDelete:,})")
         self.tabBar.setTabText(6, f"Other ({counts.otherCount:,})")
         self.purgeAction.setEnabled(counts.queuedDelete > 0 and not self.busy)
         self.purgeAction.setText(f"Purge {counts.queuedDelete:,}…" if counts.queuedDelete else "Purge…")
         self.messageLabel.setText(f"{self.model.rowCount():,} items in view · queued for delete "
                                   f"{counts.queuedDelete:,} ({fmt(counts.queuedDeleteBytes)})")
+
+    def showBreakdown(self) -> None:
+        BreakdownDialog(self.scopeLabel(), self.db.extensionBreakdown(self.scopeFolderId, self.scopeDir), self).exec()
 
     def setViewMode(self, mode: str) -> None:
         if mode not in self.views:
@@ -424,11 +492,21 @@ class MainWindow(QMainWindow):
                 Actions.openWithDefaultApp(row.path)
 
     def afterTriage(self, ids: list[int], advance: bool) -> None:
-        self.model.refreshIds(ids)
-        if advance:
-            index = self.selection.currentIndex()
-            if index.isValid() and index.row() + 1 < self.model.rowCount():
-                self.setCurrentRow(index.row() + 1)
+        """Repaint changed rows; rows that left the current tab (e.g. X in All) disappear immediately."""
+        rows = self.db.getRows(ids)
+        gone = [i for i in ids if i in rows and not PhotoDB.tabMatches(rows[i], self.tab, self.kindFilter)]
+        index = self.selection.currentIndex()
+        goneRows = [r for r in (self.model.rowForId(i) for i in gone) if r is not None]
+        position = min(goneRows) if goneRows else (index.row() if index.isValid() else 0)
+        if gone:
+            self.model.removeIds(gone)
+        goneSet = set(gone)
+        self.model.refreshIds([i for i in ids if i not in goneSet])
+        if self.model.rowCount():
+            if gone:
+                self.setCurrentRow(min(position, self.model.rowCount() - 1))  # next item slides into place
+            elif advance and position + 1 < self.model.rowCount():
+                self.setCurrentRow(position + 1)
         self.updateInspector()
         self.refreshCounts()
 

@@ -445,7 +445,7 @@ class PhotoDB:
                      descending: bool = False) -> list[int]:
         """Return ordered ids for the current scope / tab / filter.
 
-        tab: all | unreviewed | keep | delete | dupes | starred | other
+        tab: all (everything except queued-for-delete) | unreviewed | keep | delete | dupes | starred | other
         kindFilter: media | photo | video (ignored on the 'other' tab)
         """
         where, args = [], []
@@ -464,7 +464,9 @@ class PhotoDB:
                 args.append(kindFilter)
             else:
                 where.append("kind IN ('photo','video')")
-            if tab in (STATUS_UNREVIEWED, STATUS_KEEP, STATUS_DELETE):
+            if tab == "all":
+                where.append("status != 'delete'")  # queued items leave All; they live in the Delete tab
+            elif tab in (STATUS_UNREVIEWED, STATUS_KEEP, STATUS_DELETE):
                 where.append("status = ?")
                 args.append(tab)
             elif tab == "dupes":
@@ -487,6 +489,38 @@ class PhotoDB:
         sql = f"SELECT id FROM files WHERE {' AND '.join(where) or '1'} ORDER BY {order} {direction}, id"
         with self.lock:
             return [r[0] for r in self.conn.execute(sql, args)]
+
+    @staticmethod
+    def tabMatches(row: FileRow, tab: str, kindFilter: str = "media") -> bool:
+        """Whether *row* still belongs in *tab* after a triage change (mirrors queryFileIds)."""
+        if tab == "other":
+            return row.kind == KIND_OTHER
+        if row.kind not in MEDIA_KINDS or (kindFilter in MEDIA_KINDS and row.kind != kindFilter):
+            return False
+        if tab == "all":
+            return row.status != STATUS_DELETE
+        if tab in VALID_STATUSES:
+            return row.status == tab
+        if tab == "starred":
+            return bool(row.starred)
+        if tab == "dupes":
+            return row.dupGroup is not None
+        return True
+
+    def extensionBreakdown(self, folderId: int | None, dirPrefix: str | None) -> list[tuple[str, str, int, int]]:
+        """(kind, ext, count, bytes) for every extension in the scope, largest count first."""
+        where, args = [], []
+        if folderId is not None:
+            where.append("folderId = ?")
+            args.append(folderId)
+        if dirPrefix:
+            clause, clauseArgs = self._dirClause(dirPrefix)
+            where.append(clause)
+            args.extend(clauseArgs)
+        sql = (f"SELECT kind, ext, COUNT(*), COALESCE(SUM(size),0) FROM files WHERE {' AND '.join(where) or '1'} "
+               "GROUP BY kind, ext ORDER BY COUNT(*) DESC, ext")
+        with self.lock:
+            return [tuple(r) for r in self.conn.execute(sql, args)]
 
     def getRows(self, ids: Sequence[int]) -> dict[int, FileRow]:
         out: dict[int, FileRow] = {}
