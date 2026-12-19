@@ -120,6 +120,9 @@ class MainWindow(QMainWindow):
         self.tasks: list[Task] = []
         self.busy = False
         self.viewer: ViewerDialog | None = None
+        self.scanningIds: set[int] = set()
+        self.scanSeen: dict[int, int] = {}
+        self.autoScanPending = False
         self.setWindowTitle("PhotoPulse")
         self.resize(1600, 960)
 
@@ -152,9 +155,7 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geometry)
         self.setViewMode(str(self.settings.value("viewMode", "details")))
         self.refreshList()
-        neverScanned = [f for f in db.watchedFolders() if f.lastScanAt is None]
-        if neverScanned:
-            QTimer.singleShot(300, lambda: self.startScan(neverScanned))
+        QTimer.singleShot(300, self.maybeAutoScan)  # startup scope is "All": indexes every never-scanned folder
 
     # ================================================================= build
     def buildToolbar(self) -> None:
@@ -164,6 +165,13 @@ class MainWindow(QMainWindow):
         self.addToolBar(bar)
         self.scanAction = bar.addAction("Scan", lambda: self.startScan(self.foldersInScope()))
         self.scanAction.setToolTip("Scan watched folders in scope for new / changed files (adds deltas)")
+        self.autoScanAction = bar.addAction("Auto-scan on select")
+        self.autoScanAction.setCheckable(True)
+        self.autoScanAction.setChecked(str(self.settings.value("autoScanOnSelect", "true")).lower() == "true")
+        self.autoScanAction.setToolTip(
+            "When you select a folder that has never been indexed, read its file list and sizes automatically.\n"
+            "Metadata only: thumbnails are still made on demand as tiles scroll into view.")
+        self.autoScanAction.toggled.connect(self.onAutoScanToggled)
         dupButton = QToolButton()
         dupButton.setText("Duplicates")
         dupButton.setPopupMode(QToolButton.MenuButtonPopup)
@@ -339,6 +347,35 @@ class MainWindow(QMainWindow):
         self.scopeDir = path
         self.rebuildBreadcrumb()
         self.refreshList()
+        self.maybeAutoScan()
+
+    def autoScanEnabled(self) -> bool:
+        return self.autoScanAction.isChecked()
+
+    def onAutoScanToggled(self, enabled: bool) -> None:
+        self.settings.setValue("autoScanOnSelect", enabled)
+        self.refreshCounts()
+        if enabled:
+            self.maybeAutoScan()
+
+    def scopeScanStatus(self, indexedFiles: int) -> Scanner.ScopeScanStatus:
+        folders = self.db.watchedFolders()
+        inScope = folders if self.scopeFolderId is None else [f for f in folders if f.id == self.scopeFolderId]
+        seen = sum(self.scanSeen.get(f.id, 0) for f in inScope)
+        return Scanner.scopeScanStatus(folders, self.scopeFolderId, self.scanningIds, indexedFiles, seen)
+
+    def maybeAutoScan(self) -> None:
+        """Index (metadata only) the never-scanned, online folders of the active scope, if the setting is on."""
+        if not self.autoScanEnabled():
+            return
+        status = self.scopeScanStatus(0)
+        if not status.pending:
+            return
+        if self.busy:
+            self.autoScanPending = True  # picked up as soon as the running task finishes
+            self.refreshCounts()
+            return
+        self.startScan(status.pending)
 
     def onFoldersChanged(self) -> None:
         folders = self.db.watchedFolders()
@@ -346,9 +383,14 @@ class MainWindow(QMainWindow):
             self.scopeFolderId, self.scopeDir = None, None
         self.rebuildBreadcrumb()
         self.refreshList()
+        if not self.autoScanEnabled():
+            return  # manual mode: the header says "Not scanned yet" until Scan is pressed
         pending = [f for f in folders if f.lastScanAt is None or f.id == self.scopeFolderId]
         if pending:
-            self.startScan(pending)
+            if self.busy:
+                self.autoScanPending = True
+            else:
+                self.startScan(pending)
 
     def foldersInScope(self):
         folders = self.db.watchedFolders()
@@ -419,6 +461,13 @@ class MainWindow(QMainWindow):
     def refreshCounts(self) -> None:
         counts: ScopeCounts = self.db.scopeCounts(self.scopeFolderId, self.scopeDir)
         fmt = Actions.formatBytes
+        status = self.scopeScanStatus(counts.totalCount)
+        self.tabBar.setTabText(3, f"Delete ({counts.queuedDelete:,})")
+        self.purgeAction.setEnabled(counts.queuedDelete > 0 and not self.busy)
+        self.purgeAction.setText(f"Purge {counts.queuedDelete:,}…" if counts.queuedDelete else "Purge…")
+        if not status.hasCounts:
+            self.showUnscannedHeader(status)
+            return
         self.scopeCountsLabel.setText(
             f"Media {counts.mediaCount:,} · {fmt(counts.mediaBytes)}    "
             f"Other {counts.otherCount:,} · {fmt(counts.otherBytes)}    "
@@ -430,13 +479,30 @@ class MainWindow(QMainWindow):
         parts = [f"<b style='color:#ffffff'>Files {sum(r[2] for r in self.breakdown):,}</b>"]
         parts += [f"{name} <b style='color:#d7dce4'>{count:,}</b>"
                   for name, count, _ in Scanner.summarizeCategories(self.breakdown)]
+        if status.label:  # "All folders" with some folders still unindexed: counts are real but incomplete
+            parts.append(f"<b style='color:#f2c94c'>{status.label}</b>")
         self.breakdownLabel.setText("&nbsp;&nbsp;·&nbsp;&nbsp;".join(parts))
-        self.tabBar.setTabText(3, f"Delete ({counts.queuedDelete:,})")
         self.tabBar.setTabText(6, f"Other ({counts.otherCount:,})")
-        self.purgeAction.setEnabled(counts.queuedDelete > 0 and not self.busy)
-        self.purgeAction.setText(f"Purge {counts.queuedDelete:,}…" if counts.queuedDelete else "Purge…")
-        self.messageLabel.setText(f"{self.model.rowCount():,} items in view · queued for delete "
-                                  f"{counts.queuedDelete:,} ({fmt(counts.queuedDeleteBytes)})")
+        if not self.busy:
+            self.messageLabel.setText(f"{self.model.rowCount():,} items in view · queued for delete "
+                                      f"{counts.queuedDelete:,} ({fmt(counts.queuedDeleteBytes)})")
+
+    def showUnscannedHeader(self, status: Scanner.ScopeScanStatus) -> None:
+        """Header / status bar for a scope that has not been indexed yet: never show a misleading "Files 0"."""
+        if status.state == Scanner.SCAN_STATE_SCANNING:
+            hint = "file list and sizes only; thumbnails load on demand"
+        elif status.state == Scanner.SCAN_STATE_OFFLINE:
+            hint = "connect the drive, then press Scan"
+        elif self.autoScanEnabled() and status.pending and (self.busy or self.autoScanPending):
+            hint = "will start when the current task finishes"
+        else:
+            hint = "press Scan, or turn on Auto-scan on select"
+        self.scopeCountsLabel.setText("Media —    Other —    Total —")
+        self.scopeCountsLabel.setToolTip(status.label)
+        self.breakdownLabel.setText(f"<b style='color:#f2c94c'>{status.label}</b>&nbsp;&nbsp;·&nbsp;&nbsp;{hint}")
+        self.tabBar.setTabText(6, "Other (—)")
+        if not self.busy:
+            self.messageLabel.setText(f"{status.label} · {hint}")
 
     def showBreakdown(self) -> None:
         BreakdownDialog(self.scopeLabel(), self.db.extensionBreakdown(self.scopeFolderId, self.scopeDir), self).exec()
@@ -662,6 +728,10 @@ class MainWindow(QMainWindow):
         def finish() -> None:
             self.busy = False
             self.tasks.remove(task)
+            self.scanningIds = set()
+            if self.autoScanPending:
+                self.autoScanPending = False
+                QTimer.singleShot(0, self.maybeAutoScan)
             self.cancelAction.setEnabled(False)
             self.scanAction.setEnabled(True)
             self.reconcileAction.setEnabled(True)
@@ -683,6 +753,8 @@ class MainWindow(QMainWindow):
 
     def onTaskProgress(self, text: str, done: int, total: int) -> None:
         self.messageLabel.setText(text)
+        if self.scanningIds and (self.scopeFolderId is None or self.scopeFolderId in self.scanningIds):
+            self.refreshCounts()  # live "Scanning — N files found so far" in the header
         if total > 0:
             self.progress.setRange(0, total)
             self.progress.setValue(done)
@@ -698,8 +770,13 @@ class MainWindow(QMainWindow):
         folders = list(folders)
         if not folders:
             return
+        if self.busy:
+            QMessageBox.information(self, "Busy", "Another operation is running. Cancel it or wait.")
+            return
         dbPath = self.dbPath
-        seen: dict[int, int] = {}
+        seen = self.scanSeen
+        seen.clear()
+        self.scanningIds = {f.id for f in folders}
 
         def job(progress, cancelEvent):
             lock = threading.Lock()
@@ -713,6 +790,8 @@ class MainWindow(QMainWindow):
             return Scanner.scanFolders(dbPath, folders, cancelEvent, onProgress)
 
         def done(results) -> None:
+            self.scanningIds = set()
+            self.scanSeen.clear()
             inserted = sum(r.inserted for r in results)
             changed = sum(r.changed for r in results)
             offline = [r.folderId for r in results if r.offline]
@@ -729,6 +808,7 @@ class MainWindow(QMainWindow):
             self.messageLabel.setText(text)
 
         self.startTask(f"Scanning {len(folders)} folder(s)…", job, done)
+        self.refreshCounts()
 
     def startDuplicateScan(self) -> None:
         dbPath = self.dbPath

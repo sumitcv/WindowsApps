@@ -303,3 +303,48 @@ def formatDuration(seconds: float | None) -> str:
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+
+# ---------------------------------------------------------------- scan state
+SCAN_STATE_SCANNED = "scanned"
+SCAN_STATE_SCANNING = "scanning"
+SCAN_STATE_NOT_SCANNED = "notScanned"
+SCAN_STATE_INCOMPLETE = "incomplete"    # an earlier scan was cancelled / interrupted
+SCAN_STATE_OFFLINE = "offline"          # never scanned and the drive is not connected
+SCAN_STATE_PARTIAL = "partial"          # "All folders" scope with some folders still unscanned
+
+
+@dataclass
+class ScopeScanStatus:
+    state: str
+    label: str = ""
+    pending: list[WatchedFolder] = field(default_factory=list)  # online, never-scanned folders in scope
+
+    @property
+    def hasCounts(self) -> bool:
+        """False when the header should say "Not scanned yet" rather than show zero counts."""
+        return self.state in (SCAN_STATE_SCANNED, SCAN_STATE_PARTIAL)
+
+
+def scopeScanStatus(folders: list[WatchedFolder], folderId: int | None, scanningIds: set[int] | None = None,
+                    indexedFiles: int = 0, scanningSeen: int = 0) -> ScopeScanStatus:
+    """Describe whether the active scope (one watched folder, or all of them) has been indexed."""
+    scanningIds = scanningIds or set()
+    inScope = folders if folderId is None else [f for f in folders if f.id == folderId]
+    if not inScope:
+        return ScopeScanStatus(SCAN_STATE_SCANNED)
+    never = [f for f in inScope if f.lastScanAt is None]
+    pending = [f for f in never if f.id not in scanningIds and isOnline(f.path)]
+    if any(f.id in scanningIds for f in inScope):
+        found = f" — {scanningSeen:,} files found so far" if scanningSeen else ""
+        return ScopeScanStatus(SCAN_STATE_SCANNING, f"Scanning{found}…", pending)
+    if not never:
+        return ScopeScanStatus(SCAN_STATE_SCANNED)
+    if len(never) < len(inScope):
+        return ScopeScanStatus(SCAN_STATE_PARTIAL, f"{len(never)} of {len(inScope)} folders not scanned yet", pending)
+    if not pending:
+        return ScopeScanStatus(SCAN_STATE_OFFLINE, "Not scanned yet — drive offline", pending)
+    if indexedFiles:
+        return ScopeScanStatus(SCAN_STATE_INCOMPLETE,
+                               f"Scan incomplete — {indexedFiles:,} files indexed so far", pending)
+    return ScopeScanStatus(SCAN_STATE_NOT_SCANNED, "Not scanned yet", pending)
