@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sys-Cleaner — UI Design Sample</title>
+  <style>
+    :root {
+      --bg-dark: #0f172a;
+      --bg-panel: #1e293b;
+      --bg-input: #0b1220;
+      --fg-text: #f8fafc;
+      --fg-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --danger: #ef4444;
+      --border: #334155;
+      --success: #22c55e;
+      --warning: #f59e0b;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg-dark);
+      color: var(--fg-text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      padding: 18px 22px;
+      gap: 12px;
+    }
+
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    header span {
+      color: var(--fg-muted);
+      font-size: 13px;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .controls label {
+      font-size: 13px;
+      color: var(--fg-text);
+    }
+    input[type="text"], input[type="number"], select {
+      background: var(--bg-input);
+      color: var(--fg-text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="text"]:focus, input[type="number"]:focus, select:focus {
+      border-color: var(--accent);
+    }
+
+    button {
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-accent {
+      background: var(--accent);
+      color: #0f172a;
+    }
+    .btn-accent:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--border);
+      color: var(--fg-text);
+    }
+    .btn-secondary:hover:not(:disabled) { background: #475569; }
+    .btn-danger {
+      background: var(--danger);
+      color: var(--fg-text);
+    }
+    .btn-danger:hover:not(:disabled) { background: #dc2626; }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(160px, 1fr));
+      gap: 10px;
+    }
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .card-title {
+      font-size: 12px;
+      color: var(--fg-muted);
+      margin-bottom: 4px;
+    }
+    .card-val {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .filter-left, .filter-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .table-wrap {
+      flex: 1;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: auto;
+      min-height: 280px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--bg-panel);
+      color: var(--fg-text);
+      text-align: left;
+      padding: 10px 10px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+    thead th:hover { background: #26354d; }
+    tbody tr {
+      border-bottom: 1px solid #1e293b;
+    }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.08); }
+    tbody td {
+      padding: 8px 10px;
+      white-space: nowrap;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .cat-temp { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+    .cat-logs { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .cat-inst { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; }
+    .cat-large { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .safe-safe { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .safe-review { background: rgba(245, 158, 11, 0.18); color: #fde68a; }
+    .safe-caution { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex: 1;
+      min-width: 260px;
+    }
+    .progress-bar {
+      width: 210px;
+      height: 8px;
+      background: var(--bg-input);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .status-text {
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+
+    @media (max-width: 780px) {
+      .cards { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Sys-Cleaner</h1>
+    <span>UI Design Sample (Scan-only by default — nothing is deleted automatically)</span>
+  </header>
+
+  <section class="panel controls">
+    <label for="targetPath">Target Drive / Folder:</label>
+    <input id="targetPath" type="text" value="C:\" style="width: 250px;" />
+    <label for="largeMb">Large File &gt;= (MB):</label>
+    <input id="largeMb" type="number" value="100" min="10" style="width: 82px;" />
+    <button id="scanBtn" class="btn-accent" onclick="startSampleScan()">Scan System</button>
+    <button id="stopBtn" class="btn-secondary" onclick="stopSampleScan()" disabled>Stop</button>
+  </section>
+
+  <section class="cards">
+    <div class="card">
+      <div class="card-title">Files Scanned</div>
+      <div id="cardScanned" class="card-val">48,210</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Unnecessary Found</div>
+      <div id="cardFound" class="card-val">8</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Potential Space</div>
+      <div id="cardSpace" class="card-val">1.87 GB</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Manually Selected</div>
+      <div id="cardSelected" class="card-val">0 (0 B)</div>
+    </div>
+  </section>
+
+  <section class="panel filter-bar">
+    <div class="filter-left">
+      <label for="searchInput">Search:</label>
+      <input id="searchInput" type="text" placeholder="Filter by name, path, reason..." oninput="renderTable()" style="width: 240px;" />
+      <label for="catSelect">Category:</label>
+      <select id="catSelect" onchange="renderTable()">
+        <option value="All">All</option>
+        <option value="Temp & Cache">Temp &amp; Cache</option>
+        <option value="Logs & Dumps">Logs &amp; Dumps</option>
+        <option value="Installers">Installers</option>
+        <option value="Large Files">Large Files</option>
+      </select>
+      <label for="safetySelect">Safety:</label>
+      <select id="safetySelect" onchange="renderTable()">
+        <option value="All">All</option>
+        <option value="Safe">Safe</option>
+        <option value="Review">Review</option>
+        <option value="Caution">Caution</option>
+      </select>
+    </div>
+    <div class="filter-right">
+      <button class="btn-secondary" onclick="selectVisible()">Select Visible</button>
+      <button class="btn-secondary" onclick="clearSelection()">Clear Selection</button>
+    </div>
+  </section>
+
+  <section class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 48px;">Pick</th>
+          <th onclick="sortBy('name')">File Name</th>
+          <th onclick="sortBy('category')">Category</th>
+          <th onclick="sortBy('safety')">Safety</th>
+          <th onclick="sortBy('sizeBytes')">Size</th>
+          <th onclick="sortBy('modified')">Modified</th>
+          <th onclick="sortBy('safetyHint')">Delete Hint</th>
+          <th onclick="sortBy('path')">Full Path</th>
+        </tr>
+      </thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </section>
+
+  <section class="panel footer">
+    <div class="progress-wrap">
+      <div class="progress-bar"><div id="progressFill" class="progress-fill" style="width: 100%;"></div></div>
+      <div id="statusText" class="status-text">Sample scan loaded — inspect files safely; nothing is deleted automatically.</div>
+    </div>
+    <button id="recycleBtn" class="btn-danger" disabled onclick="mockRecycle()">Move Selected to Recycle Bin</button>
+  </section>
+
+  <script>
+    const sampleItems = [
+      { id: 1, name: "Win11_24H2_x64.iso", category: "Large Files", safety: "Review", sizeBytes: 1240 * 1024 * 1024, modified: "2026-09-14 18:22", safetyHint: "Review first — may be personal video, ISO, or archive", path: "C:\\Users\\Sumit\\Downloads\\Win11_24H2_x64.iso" },
+      { id: 2, name: "memory_dump.dmp", category: "Logs & Dumps", safety: "Safe", sizeBytes: 412 * 1024 * 1024, modified: "2026-11-03 09:15", safetyHint: "Safe to delete — diagnostic log/crash dump", path: "C:\\Users\\Sumit\\AppData\\Local\\CrashDumps\\memory_dump.dmp" },
+      { id: 3, name: "node-v22.11.0-x64.msi", category: "Installers", safety: "Review", sizeBytes: 31 * 1024 * 1024, modified: "2026-10-20 14:40", safetyHint: "Review first — safe if software is already installed", path: "C:\\Users\\Sumit\\Downloads\\node-v22.11.0-x64.msi" },
+      { id: 4, name: "gpu_shader_cache.bin", category: "Temp & Cache", safety: "Safe", sizeBytes: 148 * 1024 * 1024, modified: "2026-12-18 21:05", safetyHint: "Safe to delete — app/system cache regenerates if needed", path: "C:\\Users\\Sumit\\AppData\\Local\\Temp\\GPUCache\\gpu_shader_cache.bin" },
+      { id: 5, name: "update_install.log", category: "Logs & Dumps", safety: "Safe", sizeBytes: 18 * 1024 * 1024, modified: "2026-12-01 11:30", safetyHint: "Safe to delete — diagnostic log/crash dump", path: "C:\\Windows\\Temp\\update_install.log" },
+      { id: 6, name: "backup_project.bak", category: "Temp & Cache", safety: "Safe", sizeBytes: 64 * 1024 * 1024, modified: "2026-08-29 16:02", safetyHint: "Safe to delete — temporary or old backup file", path: "C:\\Users\\Sumit\\Documents\\backup_project.bak" },
+      { id: 7, name: "chrome_installer.msi", category: "Installers", safety: "Review", sizeBytes: 98 * 1024 * 1024, modified: "2026-07-12 10:12", safetyHint: "Review first — safe if software is already installed", path: "C:\\Users\\Sumit\\Downloads\\chrome_installer.msi" },
+      { id: 8, name: "Thumbs.db", category: "Temp & Cache", safety: "Safe", sizeBytes: 512 * 1024, modified: "2026-12-20 08:45", safetyHint: "Safe to delete — Windows regenerates this automatically", path: "C:\\Users\\Sumit\\Pictures\\Thumbs.db" },
+    ];
+
+    let items = [...sampleItems];
+    const selected = new Set();
+    let sortKey = "sizeBytes";
+    let sortDesc = true;
+    let scanTimer = null;
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + " B";
+      const units = ["KB", "MB", "GB", "TB"];
+      let v = bytes;
+      for (const u of units) {
+        v /= 1024;
+        if (v < 1024 || u === "TB") return v.toFixed(2) + " " + u;
+      }
+      return bytes + " B";
+    }
+
+    function badgeClass(cat) {
+      if (cat === "Temp & Cache") return "cat-temp";
+      if (cat === "Logs & Dumps") return "cat-logs";
+      if (cat === "Installers") return "cat-inst";
+      return "cat-large";
+    }
+
+    function safetyClass(safety) {
+      if (safety === "Safe") return "safe-safe";
+      if (safety === "Review") return "safe-review";
+      return "safe-caution";
+    }
+
+    function getFiltered() {
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const cat = document.getElementById("catSelect").value;
+      const safety = document.getElementById("safetySelect").value;
+      return items
+        .filter((it) => (cat === "All" || it.category === cat))
+        .filter((it) => (safety === "All" || it.safety === safety))
+        .filter((it) => !q || it.name.toLowerCase().includes(q) || it.path.toLowerCase().includes(q) || it.safetyHint.toLowerCase().includes(q))
+        .sort((a, b) => {
+          const av = a[sortKey];
+          const bv = b[sortKey];
+          if (typeof av === "number") return sortDesc ? bv - av : av - bv;
+          return sortDesc ? String(bv).localeCompare(String(av)) : String(av).localeCompare(String(bv));
+        });
+    }
+
+    function sortBy(key) {
+      if (sortKey === key) sortDesc = !sortDesc;
+      else { sortKey = key; sortDesc = key === "sizeBytes" || key === "modified"; }
+      renderTable();
+    }
+
+    function togglePick(id) {
+      if (selected.has(id)) selected.delete(id);
+      else selected.add(id);
+      updateSelectedCard();
+    }
+
+    function selectVisible() {
+      for (const it of getFiltered()) selected.add(it.id);
+      renderTable();
+      updateSelectedCard();
+    }
+
+    function clearSelection() {
+      selected.clear();
+      renderTable();
+      updateSelectedCard();
+    }
+
+    function updateSelectedCard() {
+      const selItems = items.filter((it) => selected.has(it.id));
+      const total = selItems.reduce((acc, it) => acc + it.sizeBytes, 0);
+      document.getElementById("cardSelected").textContent = `${selItems.length} (${formatSize(total)})`;
+      document.getElementById("recycleBtn").disabled = selItems.length === 0;
+    }
+
+    function updateSummaryCards() {
+      const total = items.reduce((acc, it) => acc + it.sizeBytes, 0);
+      document.getElementById("cardFound").textContent = String(items.length);
+      document.getElementById("cardSpace").textContent = formatSize(total);
+    }
+
+    function renderTable() {
+      const tbody = document.getElementById("tableBody");
+      const rows = getFiltered();
+      tbody.innerHTML = rows.map((it) => `
+        <tr>
+          <td style="text-align:center;">
+            <input type="checkbox" ${selected.has(it.id) ? "checked" : ""} onchange="togglePick(${it.id})" />
+          </td>
+          <td>${it.name}</td>
+          <td><span class="badge ${badgeClass(it.category)}">${it.category}</span></td>
+          <td><span class="badge ${safetyClass(it.safety)}">${it.safety}</span></td>
+          <td style="text-align:right;">${formatSize(it.sizeBytes)}</td>
+          <td>${it.modified}</td>
+          <td>${it.safetyHint}</td>
+          <td style="color: var(--fg-muted);">${it.path}</td>
+        </tr>
+      `).join("");
+    }
+
+    function startSampleScan() {
+      clearInterval(scanTimer);
+      items = [];
+      selected.clear();
+      updateSelectedCard();
+      renderTable();
+      document.getElementById("scanBtn").disabled = true;
+      document.getElementById("stopBtn").disabled = false;
+      let pct = 0;
+      const fill = document.getElementById("progressFill");
+      const status = document.getElementById("statusText");
+      fill.style.width = "0%";
+      status.textContent = "Scanning C:\\ ...";
+
+      scanTimer = setInterval(() => {
+        pct += 12.5;
+        const idx = Math.min(sampleItems.length, Math.floor((pct / 100) * sampleItems.length));
+        items = sampleItems.slice(0, idx);
+        document.getElementById("cardScanned").textContent = (idx * 6026).toLocaleString();
+        updateSummaryCards();
+        renderTable();
+        fill.style.width = Math.min(100, pct) + "%";
+        if (pct >= 100) {
+          clearInterval(scanTimer);
+          document.getElementById("scanBtn").disabled = false;
+          document.getElementById("stopBtn").disabled = true;
+          status.textContent = "Scan complete — 8 unnecessary files found. Nothing was deleted.";
+        }
+      }, 180);
+    }
+
+    function stopSampleScan() {
+      clearInterval(scanTimer);
+      document.getElementById("scanBtn").disabled = false;
+      document.getElementById("stopBtn").disabled = true;
+      document.getElementById("statusText").textContent = "Scan stopped by user.";
+    }
+
+    function mockRecycle() {
+      const count = selected.size;
+      if (!count) return;
+      if (!confirm(`Sample Preview: Move ${count} selected file(s) to Recycle Bin?`)) return;
+      items = items.filter((it) => !selected.has(it.id));
+      selected.clear();
+      updateSummaryCards();
+      updateSelectedCard();
+      renderTable();
+      document.getElementById("statusText").textContent = `Moved ${count} sample file(s) out of the list.`;
+    }
+
+    updateSummaryCards();
+    updateSelectedCard();
+    renderTable();
+  </script>
+</body>
+</html>
